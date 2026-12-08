@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Socket.IO Connection Test</title>
+    <script src="https://cdn.socket.io/4.8.3/socket.io.min.js"></script>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 50px auto;
+            padding: 20px;
+            background: #1a1a1a;
+            color: #fff;
+        }
+        .status {
+            padding: 15px;
+            margin: 10px 0;
+            border-radius: 5px;
+            font-weight: bold;
+        }
+        .connected { background: #2ecc71; }
+        .disconnected { background: #e74c3c; }
+        .connecting { background: #f39c12; }
+        button {
+            padding: 10px 20px;
+            margin: 5px;
+            font-size: 16px;
+            cursor: pointer;
+            border-radius: 5px;
+            border: none;
+            background: #3498db;
+            color: white;
+        }
+        button:hover { background: #2980b9; }
+        #logs {
+            background: #2c3e50;
+            padding: 15px;
+            border-radius: 5px;
+            margin-top: 20px;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+        .log-entry {
+            padding: 5px;
+            margin: 3px 0;
+            border-left: 3px solid #3498db;
+            padding-left: 10px;
+        }
+        .error { border-color: #e74c3c; color: #e74c3c; }
+        .success { border-color: #2ecc71; color: #2ecc71; }
+        .info { border-color: #3498db; color: #3498db; }
+    </style>
+</head>
+<body>
+    <h1>🔌 Socket.IO Connection Test</h1>
+    
+    <div id="status" class="status disconnected">❌ Disconnected</div>
+    
+    <div>
+        <label for="serverUrl">Server URL:</label><br>
+        <input type="text" id="serverUrl" value="https://chitpass-backend.onrender.com" style="width: 100%; padding: 10px; font-size: 16px; margin: 10px 0;">
+    </div>
+    
+    <div>
+        <button onclick="connectSocket()">🔌 Connect</button>
+        <button onclick="disconnectSocket()">❌ Disconnect</button>
+        <button onclick="testRoom()">🎮 Test Room Creation</button>
+        <button onclick="clearLogs()">🗑️ Clear Logs</button>
+    </div>
+    
+    <div id="logs">
+        <div class="log-entry info">Ready to test connection...</div>
+    </div>
+
+    <script>
+        let socket = null;
+        
+        function log(message, type = 'info') {
+            const logs = document.getElementById('logs');
+            const entry = document.createElement('div');
+            entry.className = `log-entry ${type}`;
+            entry.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+            logs.appendChild(entry);
+            logs.scrollTop = logs.scrollHeight;
+            console.log(message);
+        }
+        
+        function updateStatus(status, message) {
+            const statusDiv = document.getElementById('status');
+            statusDiv.className = `status ${status}`;
+            statusDiv.textContent = message;
+        }
+        
+        function connectSocket() {
+            const url = document.getElementById('serverUrl').value;
+            log(`Attempting to connect to: ${url}`, 'info');
+            
+            if (socket) {
+                socket.disconnect();
+            }
+            
+            updateStatus('connecting', '🔄 Connecting...');
+            
+            socket = io(url, {
+                transports: ['websocket', 'polling'],
+                upgrade: true,
+                reconnection: true,
+                reconnectionDelay: 1000,
+                reconnectionDelayMax: 5000,
+                reconnectionAttempts: 5,
+                timeout: 20000,
+                autoConnect: true,
+            });
+            
+            socket.on('connect', () => {
+                log('✅ Connected successfully! Socket ID: ' + socket.id, 'success');
+                updateStatus('connected', '✅ Connected (ID: ' + socket.id + ')');
+            });
+            
+            socket.on('connect_error', (error) => {
+                log('❌ Connection error: ' + error.message, 'error');
+                updateStatus('disconnected', '❌ Connection failed');
+            });
+            
+            socket.on('disconnect', (reason) => {
+                log('❌ Disconnected: ' + reason, 'error');
+                updateStatus('disconnected', '❌ Disconnected');
+            });
+            
+            socket.on('room_update', (data) => {
+                log('📬 Room update received: ' + JSON.stringify(data), 'info');
+            });
+            
+            socket.on('game_state', (data) => {
+                log('🎮 Game state received', 'success');
+            });
+            
+            socket.io.on('reconnect_attempt', () => {
+                log('🔄 Attempting to reconnect...', 'info');
+            });
+            
+            socket.io.on('reconnect', () => {
+                log('✅ Reconnected successfully!', 'success');
+            });
+        }
+        
+        function disconnectSocket() {
+            if (socket) {
+                socket.disconnect();
+                log('Disconnected by user', 'info');
+                updateStatus('disconnected', '❌ Disconnected');
+            }
+        }
+        
+        function testRoom() {
+            if (!socket || !socket.connected) {
+                log('❌ Not connected! Connect first.', 'error');
+                return;
+            }
+            
+            log('🎮 Testing room creation...', 'info');
+            
+            socket.emit('create_room', {
+                name: 'TestPlayer',
+                totalSeats: 4,
+                userId: null,
+                avatar: '🧪'
+            }, (response) => {
+                if (response.ok) {
+                    log('✅ Room created! Code: ' + response.code, 'success');
+                    log('Players: ' + JSON.stringify(response.players), 'info');
+                } else {
+                    log('❌ Room creation failed: ' + response.error, 'error');
+                }
+            });
+        }
+        
+        function clearLogs() {
+            document.getElementById('logs').innerHTML = '<div class="log-entry info">Logs cleared...</div>';
+        }
+    </script>
+</body>
+</html>

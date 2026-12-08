@@ -1,0 +1,574 @@
+// backend/simpleAuth.js
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const userModel = require('./userModel');
+
+const JWT_SECRET = 'chitgame-secret-key';
+
+// Register
+async function register(username, password) {
+    try {
+        // Check if user exists
+        const existing = await userModel.getUserByUsername(username);
+        if (existing) {
+            return { success: false, error: 'Username already exists' };
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+        const newUser = await userModel.createUser(username, hashedPassword);
+
+        const token = jwt.sign(
+            { id: newUser.id, username: newUser.username },
+            JWT_SECRET,
+            { expiresIn: '7d' }
+        );
+
+        return {
+            success: true,
+            token,
+            user: {
+                id: newUser.id,
+                username: newUser.username,
+                points: newUser.points
+            }
+        };
+    } catch (error) {
+        console.error('Register error:', error);
+        return { success: false, error: 'Registration failed' };
+    }
+}
+
+// Login
+async function login(username, password) {
+    try {
+        const user = await userModel.getUserByUsername(username);
+        if (!user) {
+            return { success: false, error: 'Invalid username or password' };
+        }
+
+        const validPassword = await bcrypt.compare(password, user.password);
+        if (!validPassword) {
+            return { success: false, error: 'Invalid username or password' };
+        }
+
+        const token = jwt.sign(
+            { id: user.id, username: user.username },
+            JWT_SECRET,
+            { expiresIn: '7d' }
+        );
+
+        return {
+            success: true,
+            token,
+            user: {
+                id: user.id,
+                username: user.username,
+                points: user.points
+            }
+        };
+    } catch (error) {
+        console.error('Login error:', error);
+        return { success: false, error: 'Login failed' };
+    }
+}
+
+// Verify token
+function verifyToken(token) {
+    try {
+        return jwt.verify(token, JWT_SECRET);
+    } catch (error) {
+        return null;
+    }
+}
+
+// Get user by ID (synchronous for compatibility – make async if needed)
+async function getUserById(userId) {
+    const user = await userModel.getUserById(userId);
+    if (user) {
+        return {
+            id: user.id,
+            username: user.username,
+            points: user.points,
+            gamesPlayed: user.games_played,
+            gamesWon: user.games_won
+        };
+    }
+    return null;
+}
+
+// Deduct entry fee (50 points)
+async function deductEntryFee(userId) {
+    const newPoints = await userModel.deductEntryFee(userId, 50);
+    if (newPoints === undefined) {
+        return { success: false, error: 'Insufficient points' };
+    }
+    return { success: true, points: newPoints };
+}
+
+// Award points based on position and total players
+async function awardPoints(userId, position, totalPlayers) {
+    // Points distribution table (same as original)
+    const pointsTable = {
+        2: [55, 30],
+        3: [65, 40, 23],
+        4: [80, 55, 30, 5],
+        5: [90, 60, 35, 20, 8],
+        6: [100, 70, 45, 25, 10, 5],
+        7: [110, 80, 50, 30, 15, 8, 5],
+        8: [120, 85, 55, 35, 20, 12, 8, 5]
+    };
+
+    let pointsToAdd = 0;
+    let isWin = false;
+    let isTopFinish = false;
+
+    if (position !== 999 && pointsTable[totalPlayers] && pointsTable[totalPlayers][position - 1] !== undefined) {
+        pointsToAdd = pointsTable[totalPlayers][position - 1];
+        if (position === 1) isWin = true;
+        if (position <= 2) isTopFinish = true; // Top 2 finish
+    }
+
+    const updated = await userModel.updateUserPointsAndStats(userId, pointsToAdd, isWin);
+    if (!updated) {
+        return { success: false, error: 'User not found' };
+    }
+
+    // Update quest progress for game completion
+    try {
+        // Update "play_games" quest
+        await userModel.updateQuestProgress(userId, 'play_games', 1);
+        
+        // Update "win_games" quest if player won
+        if (isWin) {
+            await userModel.updateQuestProgress(userId, 'win_games', 1);
+        }
+        
+        // Update "top_2_finish" quest if player finished in top 2
+        if (isTopFinish) {
+            await userModel.updateQuestProgress(userId, 'top_2_finish', 1);
+        }
+    } catch (error) {
+        console.error('Error updating quest progress:', error);
+    }
+
+    return {
+        success: true,
+        points: updated.points,
+        awarded: pointsToAdd
+    };
+}
+
+// Get leaderboard (top 50 players by points)
+async function getLeaderboard() {
+    const users = await userModel.getTopPlayers(50);
+    return users;
+}
+
+async function getLeaderboardWithUserRank(userId) {
+    const data = await userModel.getLeaderboardWithRank(userId);
+    return data;
+}
+
+// Save game to history
+async function saveGameHistory(userId, position, totalPlayers, pointsEarned) {
+    return await userModel.saveGameHistory(userId, position, totalPlayers, pointsEarned);
+}
+
+// Get recent games for a user
+async function getRecentGames(userId) {
+    return await userModel.getRecentGames(userId, 10);
+}
+
+// ── Ad Rewards Functions ──────────────────────────────────────────────────────
+
+async function recordAdWatch(userId, adType, pointsEarned, gemsEarned) {
+    return await userModel.recordAdWatch(userId, adType, pointsEarned, gemsEarned);
+}
+
+async function getDailyAdWatchCount(userId, adType) {
+    return await userModel.getDailyAdWatchCount(userId, adType);
+}
+
+async function getAllDailyAdWatchCounts(userId) {
+    return await userModel.getAllDailyAdWatchCounts(userId);
+}
+
+async function addGems(userId, amount) {
+    return await userModel.addGems(userId, amount);
+}
+
+async function deductGems(userId, amount) {
+    return await userModel.deductGems(userId, amount);
+}
+
+async function getUserGems(userId) {
+    return await userModel.getUserGems(userId);
+}
+
+async function updateUserPoints(userId, pointsDelta) {
+    return await userModel.updateUserPointsAndStats(userId, pointsDelta, false);
+}
+
+// ── Daily Quests Functions ────────────────────────────────────────────────────
+
+async function generateDailyQuests(userId) {
+    return await userModel.generateDailyQuests(userId);
+}
+
+async function getTodayQuests(userId) {
+    return await userModel.getTodayQuests(userId);
+}
+
+async function updateQuestProgress(userId, questType, increment) {
+    return await userModel.updateQuestProgress(userId, questType, increment);
+}
+
+async function rerollQuest(userId, questId) {
+    return await userModel.rerollQuest(userId, questId);
+}
+
+// ── Battle Pass Functions ──────────────────────────────────────────────────────
+
+async function getBattlePass(userId) {
+    return await userModel.getBattlePass(userId);
+}
+
+async function addBattlePassXP(userId, xp) {
+    return await userModel.addBattlePassXP(userId, xp);
+}
+
+async function unlockPremiumBattlePass(userId) {
+    return await userModel.unlockPremiumBattlePass(userId);
+}
+
+async function claimBattlePassReward(userId, level, isPremium) {
+    return await userModel.claimBattlePassReward(userId, level, isPremium);
+}
+
+// ── Clan Functions ─────────────────────────────────────────────────────────────
+
+async function createClan(userId, name, tag, description) {
+    return await userModel.createClan(userId, name, tag, description);
+}
+
+async function getUserClan(userId) {
+    return await userModel.getUserClan(userId);
+}
+
+async function getClanMembers(clanId) {
+    return await userModel.getClanMembers(clanId);
+}
+
+async function inviteToClan(clanId, inviterId, username) {
+    return await userModel.inviteToClan(clanId, inviterId, username);
+}
+
+async function getClanInvitations(userId) {
+    return await userModel.getClanInvitations(userId);
+}
+
+async function respondToClanInvitation(invitationId, userId, accept) {
+    return await userModel.respondToClanInvitation(invitationId, userId, accept);
+}
+
+async function leaveClan(userId) {
+    return await userModel.leaveClan(userId);
+}
+
+async function getClanLeaderboard(limit) {
+    return await userModel.getClanLeaderboard(limit);
+}
+
+async function updateClanPoints(userId, pointsEarned) {
+    return await userModel.updateClanPoints(userId, pointsEarned);
+}
+
+// ── Referral Functions ─────────────────────────────────────────────────────────
+
+async function generateReferralCode(userId) {
+    return await userModel.generateReferralCode(userId);
+}
+
+async function useReferralCode(userId, code) {
+    return await userModel.useReferralCode(userId, code);
+}
+
+async function updateReferralProgress(userId) {
+    return await userModel.updateReferralProgress(userId);
+}
+
+async function getUserReferrals(userId) {
+    return await userModel.getUserReferrals(userId);
+}
+
+// ── Tournament Functions ───────────────────────────────────────────────────────
+
+async function createTournament(name, entryFee, maxPlayers) {
+    return await userModel.createTournament(name, entryFee, maxPlayers);
+}
+
+async function joinTournament(tournamentId, userId, username) {
+    return await userModel.joinTournament(tournamentId, userId, username);
+}
+
+async function getActiveTournaments() {
+    return await userModel.getActiveTournaments();
+}
+
+async function getTournamentById(tournamentId) {
+    return await userModel.getTournamentById(tournamentId);
+}
+
+async function getTournamentParticipants(tournamentId) {
+    return await userModel.getTournamentParticipants(tournamentId);
+}
+
+async function getTournamentMatches(tournamentId) {
+    return await userModel.getTournamentMatches(tournamentId);
+}
+
+async function updateTournamentStatus(tournamentId, status) {
+    return await userModel.updateTournamentStatus(tournamentId, status);
+}
+
+async function createTournamentMatch(tournamentId, round, matchNumber, playerIds) {
+    return await userModel.createTournamentMatch(tournamentId, round, matchNumber, playerIds);
+}
+
+async function updateTournamentMatch(matchId, updates) {
+    return await userModel.updateTournamentMatch(matchId, updates);
+}
+
+async function awardTournamentPrizes(tournamentId, winnerId, runnerUpId, semiFinalistIds) {
+    return await userModel.awardTournamentPrizes(tournamentId, winnerId, runnerUpId, semiFinalistIds);
+}
+
+async function addSpectator(roomCode, userId, username) {
+    return await userModel.addSpectator(roomCode, userId, username);
+}
+
+async function removeSpectator(roomCode, userId) {
+    return await userModel.removeSpectator(roomCode, userId);
+}
+
+async function getSpectators(roomCode) {
+    return await userModel.getSpectators(roomCode);
+}
+
+async function recordGameEvent(roomCode, eventType, playerName, eventData, turnNumber) {
+    return await userModel.recordGameEvent(roomCode, eventType, playerName, eventData, turnNumber);
+}
+
+async function getGameReplay(roomCode) {
+    return await userModel.getGameReplay(roomCode);
+}
+
+// ── Daily Reward System Functions ────────────────────────────────────────────
+
+async function getDailyRewardStatus(userId) {
+    return await userModel.getDailyRewardStatus(userId);
+}
+
+async function claimDailyReward(userId) {
+    return await userModel.claimDailyReward(userId);
+}
+
+// ── Phase 6: Friends System Functions ─────────────────────────────────────────
+
+async function sendFriendRequest(fromUserId, toUsername) {
+    return await userModel.sendFriendRequest(fromUserId, toUsername);
+}
+
+async function getFriendRequests(userId) {
+    return await userModel.getFriendRequests(userId);
+}
+
+async function respondToFriendRequest(requestId, userId, accept) {
+    return await userModel.respondToFriendRequest(requestId, userId, accept);
+}
+
+async function getFriends(userId) {
+    return await userModel.getFriends(userId);
+}
+
+async function removeFriend(userId, friendId) {
+    return await userModel.removeFriend(userId, friendId);
+}
+
+async function getOnlineFriends(userId) {
+    return await userModel.getOnlineFriends(userId);
+}
+
+async function updateUserSession(userId) {
+    return await userModel.updateUserSession(userId);
+}
+
+// ── Shop System Functions ─────────────────────────────────────────────────────
+
+async function getAllShopItems() {
+    return await userModel.getAllShopItems();
+}
+
+async function getUserItems(userId) {
+    return await userModel.getUserItems(userId);
+}
+
+async function buyShopItem(userId, itemId) {
+    return await userModel.buyShopItem(userId, itemId);
+}
+
+async function equipItem(userId, itemId) {
+    return await userModel.equipItem(userId, itemId);
+}
+
+async function getActiveCosmetics(userId) {
+    return await userModel.getActiveCosmetics(userId);
+}
+
+// ── Daily Login Streak Functions ──────────────────────────────────────────────
+
+async function updateLoginStreak(userId) {
+    return await userModel.updateLoginStreak(userId);
+}
+
+async function getUserStreak(userId) {
+    return await userModel.getUserStreak(userId);
+}
+
+// ── Notifications Functions ───────────────────────────────────────────────────
+
+async function createNotification(userId, title, message, type, icon) {
+    return await userModel.createNotification(userId, title, message, type, icon);
+}
+
+async function getUserNotifications(userId, limit) {
+    return await userModel.getUserNotifications(userId, limit);
+}
+
+async function getUnreadNotificationCount(userId) {
+    return await userModel.getUnreadNotificationCount(userId);
+}
+
+async function markNotificationAsRead(notificationId, userId) {
+    return await userModel.markNotificationAsRead(notificationId, userId);
+}
+
+async function deleteNotification(notificationId, userId) {
+    return await userModel.deleteNotification(notificationId, userId);
+}
+
+async function markAllNotificationsAsRead(userId) {
+    return await userModel.markAllNotificationsAsRead(userId);
+}
+
+// ── Achievements Functions ────────────────────────────────────────────────────
+
+async function getUserAchievements(userId) {
+    return await userModel.getUserAchievements(userId);
+}
+
+async function updateAchievementProgress(userId, requirementType, increment) {
+    return await userModel.updateAchievementProgress(userId, requirementType, increment);
+}
+
+async function checkAndUnlockAchievement(userId, requirementType, currentValue) {
+    return await userModel.checkAndUnlockAchievement(userId, requirementType, currentValue);
+}
+
+async function initializeUserAchievements(userId) {
+    return await userModel.initializeUserAchievements(userId);
+}
+
+module.exports = {
+    register,
+    login,
+    verifyToken,
+    getUserById,
+    deductEntryFee,
+    awardPoints,
+    getLeaderboard,
+    getLeaderboardWithUserRank,
+    saveGameHistory,
+    getRecentGames,
+    // Ad rewards
+    recordAdWatch,
+    getDailyAdWatchCount,
+    getAllDailyAdWatchCounts,
+    addGems,
+    deductGems,
+    getUserGems,
+    updateUserPoints,
+    // Daily quests
+    generateDailyQuests,
+    getTodayQuests,
+    updateQuestProgress,
+    rerollQuest,
+    // Battle pass
+    getBattlePass,
+    addBattlePassXP,
+    unlockPremiumBattlePass,
+    claimBattlePassReward,
+    // Clans
+    createClan,
+    getUserClan,
+    getClanMembers,
+    inviteToClan,
+    getClanInvitations,
+    respondToClanInvitation,
+    leaveClan,
+    getClanLeaderboard,
+    updateClanPoints,
+    // Referrals
+    generateReferralCode,
+    useReferralCode,
+    updateReferralProgress,
+    getUserReferrals,
+    // Tournaments
+    createTournament,
+    joinTournament,
+    getActiveTournaments,
+    getTournamentById,
+    getTournamentParticipants,
+    getTournamentMatches,
+    updateTournamentStatus,
+    createTournamentMatch,
+    updateTournamentMatch,
+    awardTournamentPrizes,
+    addSpectator,
+    removeSpectator,
+    getSpectators,
+    recordGameEvent,
+    getGameReplay,
+    // Daily Reward System
+    getDailyRewardStatus,
+    claimDailyReward,
+    // Phase 6: Friends System
+    sendFriendRequest,
+    getFriendRequests,
+    respondToFriendRequest,
+    getFriends,
+    removeFriend,
+    getOnlineFriends,
+    updateUserSession,
+    // Shop System
+    getAllShopItems,
+    getUserItems,
+    buyShopItem,
+    equipItem,
+    getActiveCosmetics,
+    // Daily Login Streak
+    updateLoginStreak,
+    getUserStreak,
+    // Notifications
+    createNotification,
+    getUserNotifications,
+    getUnreadNotificationCount,
+    markNotificationAsRead,
+    deleteNotification,
+    markAllNotificationsAsRead,
+    // Achievements
+    getUserAchievements,
+    updateAchievementProgress,
+    checkAndUnlockAchievement,
+    initializeUserAchievements
+};
