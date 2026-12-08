@@ -16,6 +16,7 @@ const allowedOrigins = [
   "https://chitpass-frontend.vercel.app", // Your actual Vercel domain
   "https://chitpass-game.vercel.app", // Alternative domain (if used)
   "https://chitpass-backend.onrender.com",
+  "https://chitpass-backend-1.onrender.com",
 ];
 
 app.use(express.json());
