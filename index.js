@@ -850,6 +850,36 @@ app.post("/api/daily-reward/claim", async (req, res) => {
 
 // ── Friends System Endpoints ───────────────────────────────────────────────────
 
+app.get("/api/users/lookup", async (req, res) => {
+  const token = req.headers.authorization?.split(" ")[1];
+  if (!token) return res.json({ success: false, error: "No token" });
+
+  const decoded = auth.verifyToken(token);
+  if (!decoded) return res.json({ success: false, error: "Invalid token" });
+
+  const raw = String(req.query.q || "").trim().toUpperCase().replace(/^CP-?/, "");
+  const id = /^\d+$/.test(raw) ? String(parseInt(raw, 10)) : "";
+  if (!id) return res.json({ success: false, error: "Enter a player ID like CP00012" });
+
+  try {
+    const user = await auth.getUserById(id);
+    if (!user) return res.json({ success: false, error: "No player with that ID" });
+    let avatar = "🙂";
+    try {
+      const cosmetics = await auth.getActiveCosmetics(user.id);
+      avatar = cosmetics?.avatar?.emoji || avatar;
+    } catch {}
+    const code = `CP${String(parseInt(user.id, 10)).padStart(5, "0")}`;
+    res.json({
+      success: true,
+      player: { id: user.id, code, username: user.username, avatar },
+    });
+  } catch (error) {
+    console.error("Player lookup error:", error);
+    res.json({ success: false, error: "Could not look up that player" });
+  }
+});
+
 app.post("/api/friends/request", async (req, res) => {
   const token = req.headers.authorization?.split(" ")[1];
   if (!token) return res.json({ success: false, error: "No token" });
@@ -1015,7 +1045,7 @@ app.post("/api/rooms/invite", async (req, res) => {
 
     // Emit socket event to friend if they're online
     const friendSockets = Object.values(io.sockets.sockets).filter(
-      (s) => s.data.userId === friendId,
+      (s) => String(s.data.userId) === String(friendId),
     );
 
     friendSockets.forEach((socket) => {
