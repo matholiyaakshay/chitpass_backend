@@ -2161,6 +2161,7 @@ io.on("connection", (socket) => {
       players: room.rematchPlayers,
       host: room.host,
       totalSeats: room.totalSeats,
+      code,
     };
     room.players.forEach((pl) => {
       if (pl.socketId) io.to(pl.socketId).emit("rematch_update", payload);
@@ -2245,6 +2246,7 @@ io.on("connection", (socket) => {
       players: room.rematchPlayers || [],
       host: room.host,
       totalSeats: room.totalSeats,
+      code,
     };
     humans.forEach((pl) => {
       if (pl.socketId) io.to(pl.socketId).emit("rematch_update", payload);
