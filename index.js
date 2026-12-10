@@ -1161,20 +1161,17 @@ function checkSet(hand) {
   return null;
 }
 
-function aiPickChitToPass(hand) {
+function aiPickChitToPass(hand, avoidName) {
   const counts = {};
   hand.forEach((c) => {
     counts[c] = (counts[c] || 0) + 1;
   });
-  let minCount = 99,
-    minIdx = 0;
-  hand.forEach((c, i) => {
-    if (counts[c] < minCount) {
-      minCount = counts[c];
-      minIdx = i;
-    }
-  });
-  return minIdx;
+  const ranked = hand
+    .map((name, index) => ({ name, index, count: counts[name] }))
+    .sort((a, b) => a.count - b.count || a.index - b.index);
+  const different = avoidName ? ranked.find((item) => item.name !== avoidName) : null;
+  if (different && ranked[0] && ranked[0].name === avoidName) return different.index;
+  return ranked[0] ? ranked[0].index : 0;
 }
 
 function initGame(playerNames, isBot) {
@@ -1538,6 +1535,8 @@ function doPass(game, chitIdx) {
     if (!game.duelPasses) game.duelPasses = {};
     game.duelPasses[cur] = (game.duelPasses[cur] || 0) + 1;
   }
+  if (!game.lastPassedBy) game.lastPassedBy = {};
+  game.lastPassedBy[cur] = chit;
   game.pendingChit = chit;
   game.selectedChit = null;
   game.phase = "receive";
@@ -1652,6 +1651,8 @@ async function doEliminatedPass(game, chitIdx, roomCode) {
   }
 
   game.hands[elim] = game.hands[elim].filter((_, i) => i !== chitIdx);
+  if (!game.lastPassedBy) game.lastPassedBy = {};
+  game.lastPassedBy[elim] = chit;
   game.hands[next] = [...game.hands[next], chit];
   game.log = [
     `${elim} passed last chit to ${next} and is eliminated! 🏆`,
@@ -1753,8 +1754,9 @@ async function runAI(roomCode) {
     return;
   }
 
-  // ✅ NEW: Use faster timing when only bots remain
-  const aiDelay = game.botOnlyMode ? 150 : 900;
+  const passing = game.phase === "pass" || game.phase === "eliminated_pass";
+  const thinkMs = 2000 + Math.floor(Math.random() * 1001);
+  const aiDelay = game.botOnlyMode ? 150 : passing ? thinkMs : 900;
 
   setTimeout(async () => {
     const r = rooms[roomCode];
@@ -1793,14 +1795,14 @@ async function runAI(roomCode) {
 
     if (g.phase === "pass") {
       const cur = g.activePlayers[g.currentIdx];
-      doPass(g, aiPickChitToPass(g.hands[cur]));
+      doPass(g, aiPickChitToPass(g.hands[cur], g.lastPassedBy?.[cur]));
       if (duelIsFinished(g)) await doReceive(g, roomCode);
     } else if (g.phase === "receive") {
       await doReceive(g, roomCode);
     } else if (g.phase === "eliminated_pass") {
       await doEliminatedPass(
         g,
-        aiPickChitToPass(g.hands[g.justEliminated]),
+        aiPickChitToPass(g.hands[g.justEliminated], g.lastPassedBy?.[g.justEliminated]),
         roomCode,
       );
     }
