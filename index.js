@@ -4,6 +4,17 @@ const { Server } = require("socket.io");
 const cors = require("cors");
 const auth = require("./simpleAuth"); // Now using PostgreSQL
 
+const ENTRY_FEE = 20;
+const PRIZE_TABLE = {
+  2: [30, 5],
+  3: [28, 16, 5],
+  4: [32, 22, 12, 5],
+  5: [36, 24, 14, 8, 5],
+  6: [40, 28, 18, 12, 6, 5],
+  7: [44, 32, 22, 14, 8, 5, 5],
+  8: [48, 36, 24, 16, 10, 6, 5, 5],
+};
+
 const app = express();
 
 // CORS configuration for production
@@ -1293,15 +1304,7 @@ async function awardPointsToPlayers(roomCode) {
   const isQuickMatch = room.isQuickMatch || false; // Track if this was a quick match
 
   // Points distribution table
-  const pointsTable = {
-    2: [55, 30],
-    3: [65, 40, 23],
-    4: [80, 55, 30, 5],
-    5: [90, 60, 35, 20, 8],
-    6: [100, 70, 45, 25, 10, 5],
-    7: [110, 80, 50, 30, 15, 8, 5],
-    8: [120, 85, 55, 35, 20, 12, 8, 5],
-  };
+  const pointsTable = PRIZE_TABLE;
 
   // Store points earned for each player
   game.pointsEarned = {};
@@ -1866,7 +1869,7 @@ io.on("connection", (socket) => {
 
     // Check points
     const user = await auth.getUserById(userId);
-    if (!user || user.points < 50) {
+    if (!user || user.points < ENTRY_FEE) {
       socket.emit("queue_error", { error: "Insufficient points" });
       return;
     }
@@ -1900,11 +1903,11 @@ io.on("connection", (socket) => {
 
     if (userId) {
       const user = await auth.getUserById(userId);
-      if (!user || user.points < 50) {
+      if (!user || user.points < ENTRY_FEE) {
         return cb({
           ok: false,
           error:
-            "Insufficient points. You need at least 50 points to create a room.",
+            "Insufficient points. You need at least 20 points to create a room.",
         });
       }
     }
@@ -1940,10 +1943,10 @@ io.on("connection", (socket) => {
 
     if (userId) {
       const user = await auth.getUserById(userId);
-      if (!user || user.points < 50) {
+      if (!user || user.points < ENTRY_FEE) {
         return cb({
           ok: false,
-          error: "Insufficient points. You need at least 50 points to join.",
+          error: "Insufficient points. You need at least 20 points to join.",
         });
       }
     }
@@ -2054,7 +2057,7 @@ io.on("connection", (socket) => {
         if (!result.success) {
           return cb({
             ok: false,
-            error: `${player.name} has insufficient points (need 50)`,
+            error: `${player.name} has insufficient points (need 20)`,
           });
         }
       }

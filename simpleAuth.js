@@ -96,9 +96,9 @@ async function getUserById(userId) {
     return null;
 }
 
-// Deduct entry fee (50 points)
+// Deduct entry fee (20 points). Prize is added later, so last place is -20 + 5.
 async function deductEntryFee(userId) {
-    const newPoints = await userModel.deductEntryFee(userId, 50);
+    const newPoints = await userModel.deductEntryFee(userId, 20);
     if (newPoints === undefined) {
         return { success: false, error: 'Insufficient points' };
     }
@@ -109,13 +109,13 @@ async function deductEntryFee(userId) {
 async function awardPoints(userId, position, totalPlayers, override = null) {
     // Points distribution table (same as original)
     const pointsTable = {
-        2: [55, 30],
-        3: [65, 40, 23],
-        4: [80, 55, 30, 5],
-        5: [90, 60, 35, 20, 8],
-        6: [100, 70, 45, 25, 10, 5],
-        7: [110, 80, 50, 30, 15, 8, 5],
-        8: [120, 85, 55, 35, 20, 12, 8, 5]
+        2: [30, 5],
+        3: [28, 16, 5],
+        4: [32, 22, 12, 5],
+        5: [36, 24, 14, 8, 5],
+        6: [40, 28, 18, 12, 6, 5],
+        7: [44, 32, 22, 14, 8, 5, 5],
+        8: [48, 36, 24, 16, 10, 6, 5, 5]
     };
 
     let pointsToAdd = 0;

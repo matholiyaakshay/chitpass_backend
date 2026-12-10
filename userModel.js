@@ -40,7 +40,7 @@ async function updateUserPointsAndStats(userId, pointsDelta, isWin = false) {
     return res.rows[0];
 }
 
-async function deductEntryFee(userId, fee = 50) {
+async function deductEntryFee(userId, fee = 20) {
     const res = await pool.query(
         `UPDATE users
          SET points = points - $1, updated_at = NOW()
