@@ -1032,87 +1032,91 @@ app.post("/api/rooms/invite", async (req, res) => {
 const rooms = {};
 const matchmakingQueue = [];
 
-function tryMatchPlayers() {
-  if (matchmakingQueue.length >= 4) {
-    // Take first 4 players
-    const players = matchmakingQueue.splice(0, 4);
+async function beginQuickRoom(players) {
+  if (!players.length) return;
+  const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+  const host = players[0].username;
+  const humans = players.map((p) => ({
+    name: p.username,
+    socketId: p.socketId,
+    isBot: false,
+    userId: p.userId,
+    avatar: p.avatar,
+  }));
+  const bots = Array.from({ length: Math.max(0, 4 - humans.length) }, (_, i) => ({
+    name: botSeatName(i),
+    socketId: null,
+    isBot: true,
+    avatar: "🤖",
+  }));
 
-    // Create room
-    const code = Math.random().toString(36).slice(2, 8).toUpperCase();
-    const host = players[0].username;
+  rooms[code] = {
+    code,
+    totalSeats: 4,
+    host,
+    started: false,
+    players: [...humans, ...bots],
+    game: null,
+    isQuickMatch: true,
+  };
 
-    rooms[code] = {
+  humans.forEach((p) => {
+    const socket = io.sockets.sockets.get(p.socketId);
+    if (socket) {
+      socket.join(code);
+      socket.data.room = code;
+      socket.data.name = p.name;
+    }
+  });
+
+  io.to(code).emit("match_found", {
+    room: {
       code,
+      players: rooms[code].players,
       totalSeats: 4,
       host,
-      started: false,
-      players: players.map((p) => ({
-        name: p.username,
-        socketId: p.socketId,
-        isBot: false,
-        userId: p.userId,
-        avatar: p.avatar,
-      })),
-      game: null,
-      isQuickMatch: true,
-    };
+    },
+  });
 
-    // Join all players to room
-    players.forEach((p) => {
-      const socket = io.sockets.sockets.get(p.socketId);
-      if (socket) {
-        socket.join(code);
-        socket.data.room = code;
-        socket.data.name = p.username;
+  setTimeout(async () => {
+    const room = rooms[code];
+    if (!room || room.started) return;
+    for (const player of room.players) {
+      if (player.userId && !player.isBot) {
+        await auth.deductEntryFee(player.userId);
       }
+    }
+
+    const playerNames = room.players.map((p) => p.name);
+    const isBot = {};
+    room.players.forEach((p) => {
+      isBot[p.name] = !!p.isBot;
     });
 
-    // Notify all players
-    io.to(code).emit("match_found", {
-      room: {
-        code,
-        players: rooms[code].players,
-        totalSeats: 4,
-        host,
-      },
+    room.game = initGame(playerNames, isBot);
+    const avatars = {};
+    room.players.forEach((p) => {
+      avatars[p.name] = p.avatar || (p.isBot ? "🤖" : p.name?.[0] || "🙂");
     });
+    room.game.avatars = avatars;
+    room.started = true;
 
-    // Auto-start game after 3 seconds
-    setTimeout(async () => {
-      const room = rooms[code];
-      if (room && !room.started) {
-        // Deduct entry fee
-        for (const player of room.players) {
-          if (player.userId) {
-            await auth.deductEntryFee(player.userId);
-          }
-        }
+    if (!room.__activeCounted) {
+      room.__activeCounted = true;
+      activeGames += 1;
+      broadcastActiveGamesCount();
+    }
 
-        const playerNames = room.players.map((p) => p.name);
-        const isBot = {};
-        room.players.forEach((p) => {
-          isBot[p.name] = false;
-        });
+    io.to(code).emit("game_started");
+    broadcastGame(code);
+    await runAI(code);
+  }, 3000);
+}
 
-        room.game = initGame(playerNames, isBot);
-        const avatars = {};
-        room.players.forEach((p) => {
-          avatars[p.name] = p.avatar || (p.isBot ? "🤖" : p.name?.[0] || "🙂");
-        });
-        room.game.avatars = avatars;
-        room.started = true;
-
-        if (!room.__activeCounted) {
-          room.__activeCounted = true;
-          activeGames += 1;
-          broadcastActiveGamesCount();
-        }
-
-        io.to(code).emit("game_started");
-        broadcastGame(code);
-        await runAI(code);
-      }
-    }, 3000);
+function tryMatchPlayers() {
+  if (matchmakingQueue.length >= 4) {
+    const players = matchmakingQueue.splice(0, 4);
+    beginQuickRoom(players);
   }
 }
 
@@ -1131,6 +1135,11 @@ function broadcastQueueUpdate() {
 }
 
 // ── Game Logic (server-side) ──────────────────────────────────────────────────
+
+const BOT_NAMES = ["Bot_Alpha", "Bot_Beta", "Bot_Gamma", "Bot_Delta", "Bot_Echo", "Bot_Fox", "Bot_Nova", "Bot_Orbit"];
+function botSeatName(index) {
+  return BOT_NAMES[index] || `Bot_${index + 1}`;
+}
 
 function shuffle(arr) {
   const a = [...arr];
@@ -1206,14 +1215,22 @@ function initGame(playerNames, isBot) {
     justEliminated: null,
     loser: null,
     pointsEarned: {},
-    log:
+    log: [
       playerNames.length === 2
-        ? [
-            `🎮 Game started! ${playerNames[startIdx]} goes first. ⚠️ BLIND MODE - You can't see your chits!`,
-          ]
-        : [`🎮 Game started! ${playerNames[startIdx]} goes first.`],
-    turnCount: 0,
-    blindMode: playerNames.length === 2,
+        ? `🎮 Game started! ${playerNames[startIdx]} goes first. Final: each player passes 2 chits.`
+        : `🎮 Game started! ${playerNames[startIdx]} goes first.`,
+    ],
+    turnCount: 1,
+    passesThisRound: 0,
+    roundPassed: [],
+    awayPlayers: [],
+    blindMode: false,
+    finalDuel: playerNames.length === 2,
+    duelPasses: playerNames.length === 2
+      ? Object.fromEntries(playerNames.map((name) => [name, 0]))
+      : {},
+    tie: false,
+    tiedPlayers: [],
   };
 }
 
@@ -1225,17 +1242,47 @@ function publicState(game, viewerName) {
   };
   game.playerNames.forEach((p) => {
     if (p === viewerName) {
-      if (game.blindMode) {
-        pub.hands[p] = game.hands[p].map(() => "?");
-      } else {
-        pub.hands[p] = game.hands[p];
-      }
+      pub.hands[p] = game.hands[p];
     } else {
       pub.hands[p] = game.hands[p].map(() => "?");
     }
   });
   console.log("Broadcasting game state with pointsEarned:", pub.pointsEarned);
   return pub;
+}
+
+function beginFinalDuel(game) {
+  if (game.finalDuel || game.activePlayers.length !== 2) return;
+  game.finalDuel = true;
+  game.blindMode = false;
+  game.duelPasses = {};
+  game.activePlayers.forEach((name) => {
+    game.duelPasses[name] = 0;
+  });
+  game.log = [
+    `Final: ${game.activePlayers.join(" and ")} each pass 2 chits. No SET splits the points.`,
+    ...game.log.slice(0, 19),
+  ];
+}
+
+function duelIsFinished(game) {
+  return (
+    game.finalDuel &&
+    game.activePlayers.length === 2 &&
+    game.activePlayers.every((name) => (game.duelPasses?.[name] || 0) >= 2)
+  );
+}
+
+async function endDuelDraw(game, roomCode) {
+  game.tie = true;
+  game.tiedPlayers = [...game.activePlayers];
+  game.loser = null;
+  game.phase = "gameover";
+  game.log = [
+    `No SET. ${game.tiedPlayers.join(" and ")} split the points.`,
+    ...game.log.slice(0, 19),
+  ];
+  await awardPointsToPlayers(roomCode);
 }
 
 async function awardPointsToPlayers(roomCode) {
@@ -1246,7 +1293,6 @@ async function awardPointsToPlayers(roomCode) {
   const totalPlayers = game.playerNames.length;
   const winners = [...game.eliminated];
   const loser = game.loser;
-  const isBlindMode = game.blindMode || false; // Track if game ended in blind mode
   const isQuickMatch = room.isQuickMatch || false; // Track if this was a quick match
 
   // Points distribution table
@@ -1300,10 +1346,6 @@ async function awardPointsToPlayers(roomCode) {
         await auth.updateAchievementProgress(player.userId, "games_played", 1);
         if (position === 1) {
           await auth.updateAchievementProgress(player.userId, "games_won", 1);
-          // Track blind mode win quest if they won in blind mode
-          if (isBlindMode) {
-            await auth.updateQuestProgress(player.userId, "blind_mode_win", 1);
-          }
         }
         await auth.updateAchievementProgress(
           player.userId,
@@ -1321,7 +1363,35 @@ async function awardPointsToPlayers(roomCode) {
     }
   }
 
-  if (loser) {
+  if (game.tie && Array.isArray(game.tiedPlayers) && game.tiedPlayers.length === 2) {
+    const table = pointsTable[totalPlayers] || [];
+    const nextPlace = winners.length;
+    const sharedPoints = Math.floor(((table[nextPlace] || 0) + (table[nextPlace + 1] || 0)) / 2);
+    const sharedPosition = nextPlace + 1;
+    const isTopFinish = sharedPosition <= 2;
+
+    for (const playerName of game.tiedPlayers) {
+      game.pointsEarned[playerName] = sharedPoints;
+      const player = room.players.find((p) => p.name === playerName);
+      if (player && !player.isBot && player.userId) {
+        const result = await auth.awardPoints(player.userId, sharedPosition, totalPlayers, {
+          points: sharedPoints,
+          isWin: false,
+          isTopFinish,
+        });
+        if (result.success) {
+          await auth.saveGameHistory(player.userId, sharedPosition, totalPlayers, sharedPoints);
+          await auth.updateAchievementProgress(player.userId, "games_played", 1);
+          await auth.updateAchievementProgress(player.userId, "points_earned", sharedPoints);
+          if (isQuickMatch) {
+            await auth.updateQuestProgress(player.userId, "quick_match", 1);
+          }
+        } else {
+          console.error(`Failed to award split points to ${playerName}:`, result.error);
+        }
+      }
+    }
+  } else if (loser) {
     const player = room.players.find((p) => p.name === loser);
     const lastPosition = winners.length + 1;
     const pointsAwarded = pointsTable[totalPlayers]?.[lastPosition - 1] || 0;
@@ -1368,6 +1438,7 @@ async function awardPointsToPlayers(roomCode) {
   }
 
   console.log("Final pointsEarned:", game.pointsEarned);
+  emitTableReady(roomCode);
 
   // Decrement active games counter once per finished game.
   if (!game.__activeGameDecremented) {
@@ -1375,6 +1446,61 @@ async function awardPointsToPlayers(roomCode) {
     activeGames = Math.max(0, activeGames - 1);
     broadcastActiveGamesCount();
   }
+}
+
+function emitTableReady(roomCode) {
+  const room = rooms[roomCode];
+  if (!room) return;
+  const humans = room.players.filter(
+    (p) => !p.isBot && p.socketId && io.sockets.sockets.get(p.socketId),
+  );
+  if (humans.length && !humans.some((p) => p.name === room.host)) {
+    room.host = humans[0].name;
+  }
+  io.to(roomCode).emit("table_ready", {
+    humans: humans.map((p) => ({ name: p.name, avatar: p.avatar })),
+    totalSeats: room.totalSeats,
+    host: room.host,
+  });
+}
+
+function noteRoundPass(game, passer) {
+  if (!passer) return;
+  if (!Array.isArray(game.roundPassed)) game.roundPassed = [];
+  if (!game.roundPassed.includes(passer)) game.roundPassed.push(passer);
+  const stillIn = game.activePlayers.every((name) => game.roundPassed.includes(name));
+  if (stillIn && game.activePlayers.length > 0) {
+    game.turnCount = (game.turnCount || 1) + 1;
+    game.roundPassed = [];
+  }
+}
+
+function convertPlayerToBot(room, name) {
+  if (!room?.game || room.game.phase === "gameover" || !name) return;
+  const game = room.game;
+  const pl = room.players.find((p) => p.name === name);
+  if (!pl || pl.isBot || game.awayPlayers?.includes(name)) return;
+  pl.away = true;
+  pl.socketId = null;
+  game.isBot[name] = true;
+  game.awayPlayers = [...(game.awayPlayers || []), name];
+  game.log = [
+    `${name} left. A bot is playing their seat until they rejoin.`,
+    ...game.log.slice(0, 19),
+  ];
+  if (room.host === name) {
+    const nextHost = room.players.find(
+      (p) => p.name !== name && !p.isBot && !p.away && p.socketId,
+    );
+    if (nextHost) room.host = nextHost.name;
+  }
+  const notice = { name, code: room.code, host: room.host };
+  room.players.forEach((p) => {
+    if (p.socketId) io.to(p.socketId).emit("player_away", notice);
+  });
+  io.to(room.code).emit("player_away", notice);
+  broadcastGame(room.code);
+  runAI(room.code);
 }
 
 function broadcastGame(roomCode) {
@@ -1408,6 +1534,10 @@ function doPass(game, chitIdx) {
   }
 
   game.hands[cur] = game.hands[cur].filter((_, i) => i !== chitIdx);
+  if (game.finalDuel) {
+    if (!game.duelPasses) game.duelPasses = {};
+    game.duelPasses[cur] = (game.duelPasses[cur] || 0) + 1;
+  }
   game.pendingChit = chit;
   game.selectedChit = null;
   game.phase = "receive";
@@ -1416,6 +1546,7 @@ function doPass(game, chitIdx) {
     `${cur} passed a chit face-down to ${next}.`,
     ...game.log.slice(0, 19),
   ];
+  noteRoundPass(game, cur);
 }
 
 async function doReceive(game, roomCode) {
@@ -1423,7 +1554,6 @@ async function doReceive(game, roomCode) {
   const newHand = [...game.hands[cur], game.pendingChit];
   game.hands[cur] = newHand;
   game.pendingChit = null;
-  game.turnCount += 1;
   const setName = checkSet(newHand);
 
   if (setName) {
@@ -1440,34 +1570,28 @@ async function doReceive(game, roomCode) {
       }
     }
 
-    // In blind mode (2 players), if player gets SET with 5 chits, they win immediately
-    if (
-      game.blindMode &&
-      game.activePlayers.length === 2 &&
-      newHand.length === 5
-    ) {
+    if (game.activePlayers.length === 2) {
+      const other = game.activePlayers.find((p) => p !== cur);
       game.log = [
-        `🎉 ${cur} got 4 "${setName}" — SET in BLIND MODE! ${cur} WINS!`,
+        `🎉 ${cur} got 4 "${setName}" and wins!`,
         ...game.log.slice(0, 19),
       ];
       game.eliminated = [...game.eliminated, cur];
       game.hands[cur] = [];
       game.activePlayers = game.activePlayers.filter((p) => p !== cur);
-      game.loser = game.activePlayers[0];
+      game.loser = other;
       game.phase = "gameover";
-      game.log = [
-        `😢 ${game.loser} is last — ${game.loser} LOSES!`,
-        ...game.log.slice(0, 19),
-      ];
+      game.justEliminated = null;
       await awardPointsToPlayers(roomCode);
-    } else {
-      // Normal mode: must pass extra chit
-      game.log = [
-        `🎉 ${cur} got 4 "${setName}" — SET! Must pass extra chit before leaving.`,
-        ...game.log.slice(0, 19),
-      ];
-      game.phase = "eliminated_pass";
-      game.justEliminated = cur;
+      return;
+    }
+
+    game.log = [
+      `🎉 ${cur} got 4 "${setName}" — SET! Must pass extra chit before leaving.`,
+      ...game.log.slice(0, 19),
+    ];
+    game.phase = "eliminated_pass";
+    game.justEliminated = cur;
 
       // ✅ NEW: If human gets eliminated and only bots would remain, auto-complete their pass
       const isHuman = !game.isBot[cur];
@@ -1491,7 +1615,8 @@ async function doReceive(game, roomCode) {
           return; // Exit early, doEliminatedPass handles everything
         }
       }
-    }
+  } else if (duelIsFinished(game)) {
+    await endDuelDraw(game, roomCode);
   } else {
     game.phase = "pass";
     const nextName =
@@ -1539,12 +1664,8 @@ async function doEliminatedPass(game, chitIdx, roomCode) {
   game.activePlayers = game.activePlayers.filter((p) => p !== elim);
   game.justEliminated = null;
 
-  if (game.activePlayers.length === 2 && !game.blindMode) {
-    game.blindMode = true;
-    game.log = [
-      `⚠️ BLIND MODE! Only 2 players left - playing blind now!`,
-      ...game.log.slice(0, 19),
-    ];
+  if (game.activePlayers.length === 2) {
+    beginFinalDuel(game);
   }
 
   if (game.activePlayers.length === 1) {
@@ -1575,35 +1696,14 @@ async function doEliminatedPass(game, chitIdx, roomCode) {
       }
     }
 
-    // In blind mode (2 players), if next player gets SET with 5 chits, they win immediately
-    if (
-      game.blindMode &&
-      game.activePlayers.length === 2 &&
-      game.hands[next].length === 5
-    ) {
-      game.log = [
-        `🎉 ${next} got 4 "${setName}" — SET in BLIND MODE! ${next} WINS!`,
-        ...game.log.slice(0, 19),
-      ];
-      game.eliminated = [...game.eliminated, next];
-      game.hands[next] = [];
-      game.activePlayers = game.activePlayers.filter((p) => p !== next);
-      game.loser = game.activePlayers[0];
-      game.phase = "gameover";
-      game.log = [
-        `😢 ${game.loser} is last — ${game.loser} LOSES!`,
-        ...game.log.slice(0, 19),
-      ];
-      await awardPointsToPlayers(roomCode);
-    } else {
-      // Normal mode: must pass extra chit
-      game.log = [
-        `🎉 ${next} also got 4 "${setName}" — SET! Must pass extra chit.`,
-        ...game.log.slice(0, 19),
-      ];
-      game.phase = "eliminated_pass";
-      game.justEliminated = next;
-    }
+    game.log = [
+      `🎉 ${next} also got 4 "${setName}" — SET! Must pass extra chit.`,
+      ...game.log.slice(0, 19),
+    ];
+    game.phase = "eliminated_pass";
+    game.justEliminated = next;
+  } else if (duelIsFinished(game)) {
+    await endDuelDraw(game, roomCode);
   } else {
     game.phase = "pass";
     game.log = [
@@ -1683,9 +1783,18 @@ async function runAI(roomCode) {
       return;
     }
 
+    const actor = g.phase === "eliminated_pass"
+      ? g.justEliminated
+      : g.activePlayers[g.currentIdx];
+    if (!g.isBot[actor]) {
+      broadcastGame(roomCode);
+      return;
+    }
+
     if (g.phase === "pass") {
       const cur = g.activePlayers[g.currentIdx];
       doPass(g, aiPickChitToPass(g.hands[cur]));
+      if (duelIsFinished(g)) await doReceive(g, roomCode);
     } else if (g.phase === "receive") {
       await doReceive(g, roomCode);
     } else if (g.phase === "eliminated_pass") {
@@ -1912,6 +2021,28 @@ io.on("connection", (socket) => {
   socket.on("start_game", async ({ code }, cb) => {
     const room = rooms[code];
     if (!room) return cb({ ok: false, error: "Room not found." });
+    if (room.started && room.game && room.game.phase !== "gameover") {
+      return cb({ ok: false, error: "Game already started." });
+    }
+    if (room.game?.phase === "gameover" && (room.rematchPlayers || []).length < 2) {
+      return cb({ ok: false, error: "Need at least 2 players ready." });
+    }
+
+    const wanted = new Set(room.rematchPlayers || []);
+    if (wanted.size) wanted.add(socket.data.name);
+    room.players = room.players.filter((p) => {
+      if (p.isBot || p.away) return false;
+      if (!p.socketId || !io.sockets.sockets.get(p.socketId)) return false;
+      if (wanted.size && !wanted.has(p.name)) return false;
+      return true;
+    });
+    room.rematchPlayers = [];
+    if (room.players.length === 0) {
+      return cb({ ok: false, error: "No players left." });
+    }
+    if (!room.players.some((p) => p.name === room.host)) {
+      room.host = room.players[0].name;
+    }
     if (room.host !== socket.data.name)
       return cb({ ok: false, error: "Only host can start." });
 
@@ -1930,7 +2061,7 @@ io.on("connection", (socket) => {
     const needed = room.totalSeats - room.players.length;
     for (let i = 0; i < needed; i++) {
       room.players.push({
-        name: `Bot ${i + 1}`,
+        name: botSeatName(i),
         socketId: null,
         isBot: true,
         avatar: "🤖",
@@ -1963,6 +2094,170 @@ io.on("connection", (socket) => {
     cb({ ok: true });
   });
 
+  const onEmote = ({ code, roomCode, emote, emoji, name, playerName }) => {
+    const roomId = code || roomCode;
+    const room = rooms[roomId];
+    const raw = typeof emote === "string" ? emote : emoji;
+    if (!room || typeof raw !== "string") return;
+    const text = Array.from(raw).slice(0, 2).join("");
+    if (!text) return;
+    socket.join(roomId);
+    const who = name || playerName || socket.data.name;
+    let player = room.players.find((p) => p.socketId === socket.id);
+    if (!player && who) {
+      player = room.players.find((p) => p.name === who);
+      if (player) player.socketId = socket.id;
+    }
+    if (!player) return;
+    const payload = {
+      player: player.name,
+      playerName: player.name,
+      emote: text,
+      emoji: text,
+      id: `${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      timestamp: Date.now(),
+    };
+    if (room.game) {
+      const now = Date.now();
+      room.game.liveEmotes = [...(room.game.liveEmotes || []), payload]
+        .filter((item) => now - Number(String(item.id).split("-")[0]) < 4000)
+        .slice(-8);
+      room.game.log = [
+        `💬 ${payload.id}::${player.name}::${text}`,
+        ...room.game.log.slice(0, 19),
+      ];
+    }
+    const sent = new Set();
+    const deliver = (id) => {
+      if (!id || sent.has(id)) return;
+      sent.add(id);
+      const live = io.sockets.sockets.get(id);
+      if (live) {
+        live.emit("player_emote", payload);
+        live.emit("emoji-received", payload);
+      }
+    };
+    room.players.forEach((pl) => deliver(pl.socketId));
+    const joined = io.sockets.adapter.rooms.get(roomId);
+    if (joined) joined.forEach((id) => deliver(id));
+    deliver(socket.id);
+    if (room.game) broadcastGame(roomId);
+  };
+  socket.on("emote", onEmote);
+  socket.on("send-emoji", onEmote);
+  socket.on("send-emoji-game", onEmote);
+  socket.on("send-emoji-lobby", onEmote);
+
+  socket.on("choose_rematch", ({ code }) => {
+    const room = rooms[code];
+    if (!room || socket.data.name == null) return;
+    if (!room.rematchPlayers) room.rematchPlayers = [];
+    if (!room.rematchPlayers.includes(socket.data.name)) {
+      room.rematchPlayers.push(socket.data.name);
+    }
+    const payload = {
+      players: room.rematchPlayers,
+      host: room.host,
+      totalSeats: room.totalSeats,
+    };
+    room.players.forEach((pl) => {
+      if (pl.socketId) io.to(pl.socketId).emit("rematch_update", payload);
+    });
+    io.to(code).emit("rematch_update", payload);
+  });
+
+  socket.on("rejoin_seat", ({ code, name, userId }, cb) => {
+    const room = rooms[code];
+    if (!room || !room.game || room.game.phase === "gameover") {
+      return cb?.({ ok: false, error: "That game is already over." });
+    }
+    const uid = userId == null ? "" : String(userId);
+    const pl = room.players.find(
+      (p) =>
+        (uid && p.userId != null && String(p.userId) === uid) ||
+        p.name === name ||
+        p.name === socket.data.name,
+    );
+    if (!pl) return cb?.({ ok: false, error: "Seat not found." });
+    pl.socketId = socket.id;
+    pl.away = false;
+    pl.isBot = false;
+    room.game.isBot[pl.name] = false;
+    room.game.awayPlayers = (room.game.awayPlayers || []).filter((n) => n !== pl.name);
+    room.game.log = [`${pl.name} rejoined.`, ...room.game.log.slice(0, 19)];
+    socket.join(code);
+    socket.data.room = code;
+    socket.data.name = pl.name;
+    if (userId) socket.data.userId = userId;
+    const back = { name: pl.name, code };
+    room.players.forEach((p) => {
+      if (p.socketId) io.to(p.socketId).emit("player_back", back);
+    });
+    broadcastGame(code);
+    cb?.({ ok: true, code, name: pl.name, host: room.host, totalSeats: room.totalSeats });
+  });
+  socket.on("rejoin-game", (data, cb) => {
+    socket.listeners("rejoin_seat").forEach((fn) => fn(data, cb));
+  });
+
+  socket.on("back_to_lobby", ({ code }) => {
+    const room = rooms[code];
+    if (!room || room.host !== socket.data.name) return;
+    const humans = room.players.filter(
+      (p) => !p.isBot && p.socketId && io.sockets.sockets.get(p.socketId),
+    );
+    if (!humans.length) return;
+    room.players = humans;
+    if (!humans.some((p) => p.name === room.host)) room.host = humans[0].name;
+    room.game = null;
+    room.started = false;
+    io.to(code).emit("room_update", {
+      code,
+      players: room.players,
+      totalSeats: room.totalSeats,
+      host: room.host,
+    });
+    io.to(code).emit("returned_to_lobby");
+  });
+
+  socket.on("leave_table", () => {
+    const code = socket.data.room;
+    const room = code && rooms[code];
+    if (!room) return;
+    const name = socket.data.name;
+    room.players = room.players.filter(
+      (p) => p.socketId !== socket.id && p.name !== name,
+    );
+    if (room.rematchPlayers) {
+      room.rematchPlayers = room.rematchPlayers.filter((n) => n !== name);
+    }
+    socket.leave(code);
+    delete socket.data.room;
+    const humans = room.players.filter((p) => !p.isBot && !p.away);
+    if (!humans.length) {
+      delete rooms[code];
+      return;
+    }
+    if (!humans.some((p) => p.name === room.host)) room.host = humans[0].name;
+    const payload = {
+      players: room.rematchPlayers || [],
+      host: room.host,
+      totalSeats: room.totalSeats,
+    };
+    humans.forEach((pl) => {
+      if (pl.socketId) io.to(pl.socketId).emit("rematch_update", payload);
+    });
+    emitTableReady(code);
+  });
+
+  socket.on("start_queue_now", () => {
+    const index = matchmakingQueue.findIndex((p) => p.socketId === socket.id);
+    if (index === -1) return;
+    const players = matchmakingQueue.splice(0, matchmakingQueue.length);
+    broadcastQueueUpdate();
+    beginQuickRoom(players);
+  });
+
   socket.on("action_pass", ({ code, chitIdx }) => {
     const room = rooms[code];
     if (!room || !room.game) return;
@@ -1988,6 +2283,14 @@ io.on("connection", (socket) => {
       }
 
       doPass(game, chitIdx);
+      if (duelIsFinished(game)) {
+        (async () => {
+          await doReceive(game, code);
+          broadcastGame(code);
+          await runAI(code);
+        })();
+        return;
+      }
     } else if (game.phase === "eliminated_pass") {
       if (game.justEliminated !== name) return;
 
@@ -2051,19 +2354,16 @@ io.on("connection", (socket) => {
     });
   });
 
-  socket.on("player_exit", async ({ code }) => {
+  socket.on("player_exit", ({ code }) => {
     const room = rooms[code];
-    if (!room || !room.game) return;
-    const game = room.game;
-    const name = socket.data.name;
+    if (!room || !room.game || room.game.phase === "gameover") return;
+    convertPlayerToBot(room, socket.data.name);
+  });
 
-    if (game.phase !== "gameover") {
-      const player = room.players.find((p) => p.name === name);
-      if (player && !player.isBot && player.userId) {
-        await auth.awardPoints(player.userId, 999, game.playerNames.length);
-        console.log(`${name} exited mid-game - awarded 0 points (forfeit)`);
-      }
-    }
+  socket.on("become_bot", ({ code, name }) => {
+    const room = rooms[code];
+    if (!room || !room.game || room.game.phase === "gameover") return;
+    convertPlayerToBot(room, name || socket.data.name);
   });
 
   socket.on("disconnect", async () => {
@@ -2084,49 +2384,14 @@ io.on("connection", (socket) => {
     const room = rooms[code];
     const pl = room.players.find((p) => p.socketId === socket.id);
 
-    if (pl && room.started && room.game && room.game.phase !== "gameover") {
-      if (!pl.isBot && pl.userId) {
-        await auth.awardPoints(pl.userId, 999, room.game.playerNames.length);
-        console.log(`${pl.name} forfeited - awarded 0 points`);
-      }
-
-      // ✅ NEW: Check if only bots remain after human disconnect
-      if (!pl.isBot && room.game.phase !== "gameover") {
-        // Remove the disconnected player from active players if still in game
-        if (room.game.activePlayers.includes(pl.name)) {
-          room.game.activePlayers = room.game.activePlayers.filter(
-            (p) => p !== pl.name,
-          );
-          room.game.eliminated = [...room.game.eliminated, pl.name];
-          room.game.log = [
-            `${pl.name} disconnected and was eliminated!`,
-            ...room.game.log.slice(0, 19),
-          ];
-
-          // Check if game should end
-          if (room.game.activePlayers.length === 1) {
-            room.game.loser = room.game.activePlayers[0];
-            room.game.phase = "gameover";
-            room.game.log = [
-              `😢 ${room.game.loser} is last — ${room.game.loser} LOSES!`,
-              ...room.game.log.slice(0, 19),
-            ];
-            await awardPointsToPlayers(code);
-            broadcastGame(code);
-          } else if (isOnlyBotsRemaining(room.game)) {
-            // Only bots remain - enable fast mode
-            console.log(
-              `[Bot-Only] Human disconnected from room ${code}. Only bots remain. Starting fast simulation...`,
-            );
-            room.game.botOnlyMode = true;
-            // Trigger AI to continue
-            await runAI(code);
-          }
-        }
-      }
+    if (pl && room.started && room.game && room.game.phase !== "gameover" && !pl.isBot) {
+      convertPlayerToBot(room, pl.name);
     }
 
     if (pl) pl.socketId = null;
+    if (room.game && room.game.phase === "gameover") {
+      emitTableReady(code);
+    }
     if (!room.started) {
       io.to(code).emit("room_update", {
         players: room.players,

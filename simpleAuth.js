@@ -106,7 +106,7 @@ async function deductEntryFee(userId) {
 }
 
 // Award points based on position and total players
-async function awardPoints(userId, position, totalPlayers) {
+async function awardPoints(userId, position, totalPlayers, override = null) {
     // Points distribution table (same as original)
     const pointsTable = {
         2: [55, 30],
@@ -122,7 +122,11 @@ async function awardPoints(userId, position, totalPlayers) {
     let isWin = false;
     let isTopFinish = false;
 
-    if (position !== 999 && pointsTable[totalPlayers] && pointsTable[totalPlayers][position - 1] !== undefined) {
+    if (override && Number.isFinite(override.points)) {
+        pointsToAdd = override.points;
+        isWin = !!override.isWin;
+        isTopFinish = !!override.isTopFinish;
+    } else if (position !== 999 && pointsTable[totalPlayers] && pointsTable[totalPlayers][position - 1] !== undefined) {
         pointsToAdd = pointsTable[totalPlayers][position - 1];
         if (position === 1) isWin = true;
         if (position <= 2) isTopFinish = true; // Top 2 finish
