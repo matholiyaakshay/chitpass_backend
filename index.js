@@ -1581,59 +1581,104 @@ function doPass(game, chitIdx) {
   noteRoundPass(game, cur);
 }
 
+function takeSet(hand, setName) {
+  const extras = [];
+  let removed = 0;
+  (hand || []).forEach((card) => {
+    if (card === setName && removed < 4) removed += 1;
+    else extras.push(card);
+  });
+  return extras;
+}
+
+function cardsInPlay(game) {
+  const pending = game.pendingChit ? 1 : 0;
+  const held = (game.activePlayers || []).reduce(
+    (sum, name) => sum + (game.hands[name]?.length || 0),
+    0,
+  );
+  return held + pending;
+}
+
+async function finishSet(game, playerName, roomCode) {
+  const setName = checkSet(game.hands[playerName] || []);
+  if (!setName || !game.activePlayers.includes(playerName)) return false;
+
+  const room = rooms[roomCode];
+  if (room) {
+    const player = room.players.find((p) => p.name === playerName);
+    if (player && !player.isBot && player.userId) {
+      try {
+        await auth.updateQuestProgress(player.userId, "make_sets", 1);
+      } catch (error) {
+        console.error("Error updating make_sets quest:", error);
+      }
+    }
+  }
+
+  const idx = game.activePlayers.indexOf(playerName);
+  const nextName = game.activePlayers[(idx + 1) % game.activePlayers.length];
+  const extras = takeSet(game.hands[playerName], setName);
+  game.hands[playerName] = [];
+  game.eliminated = [...game.eliminated, playerName];
+  game.activePlayers = game.activePlayers.filter((p) => p !== playerName);
+  game.justEliminated = null;
+  game.pendingChit = null;
+  game.log = [
+    `🎉 ${playerName} got 4 "${setName}" and wins!`,
+    ...game.log.slice(0, 19),
+  ];
+
+  const receiver = game.activePlayers.includes(nextName)
+    ? nextName
+    : game.activePlayers[0];
+  if (receiver && extras.length) {
+    game.hands[receiver] = [...(game.hands[receiver] || []), ...extras];
+  }
+
+  if (game.activePlayers.length <= 1) {
+    game.loser = game.activePlayers[0] || null;
+    game.phase = "gameover";
+    game.log = [
+      game.loser ? `😢 ${game.loser} is last — ${game.loser} LOSES!` : `${playerName} wins!`,
+      ...game.log.slice(0, 19),
+    ];
+    await awardPointsToPlayers(roomCode);
+    return true;
+  }
+
+  if (game.activePlayers.length === 2) beginFinalDuel(game);
+  const nextIdx = Math.max(0, game.activePlayers.indexOf(receiver));
+  game.currentIdx = nextIdx;
+
+  if (checkSet(game.hands[receiver] || [])) {
+    await finishSet(game, receiver, roomCode);
+    return true;
+  }
+
+  game.phase = "pass";
+  game.log = [
+    `Now ${game.activePlayers[game.currentIdx]}'s turn.`,
+    ...game.log.slice(0, 19),
+  ];
+  if (isOnlyBotsRemaining(game)) game.botOnlyMode = true;
+  const expected = 4 * game.activePlayers.length;
+  if (cardsInPlay(game) !== expected) {
+    console.warn(`[Chits] ${roomCode} has ${cardsInPlay(game)} chits, expected ${expected}`);
+  }
+  return true;
+}
+
 async function doReceive(game, roomCode) {
   const cur = game.activePlayers[game.currentIdx];
-  const newHand = [...game.hands[cur], game.pendingChit];
+  if (!game.pendingChit) return;
+  const newHand = [...(game.hands[cur] || []), game.pendingChit];
   game.hands[cur] = newHand;
   game.pendingChit = null;
   const setName = checkSet(newHand);
 
   if (setName) {
-    // Track make_sets quest
-    const room = rooms[roomCode];
-    if (room) {
-      const player = room.players.find((p) => p.name === cur);
-      if (player && !player.isBot && player.userId) {
-        try {
-          await auth.updateQuestProgress(player.userId, "make_sets", 1);
-        } catch (error) {
-          console.error("Error updating make_sets quest:", error);
-        }
-      }
-    }
-
-    const nextName =
-      game.activePlayers[(game.currentIdx + 1) % game.activePlayers.length];
-    game.hands[cur] = [];
-    game.eliminated = [...game.eliminated, cur];
-    game.activePlayers = game.activePlayers.filter((p) => p !== cur);
-    game.justEliminated = null;
-    game.pendingChit = null;
-    game.log = [
-      `🎉 ${cur} got 4 "${setName}" and wins!`,
-      ...game.log.slice(0, 19),
-    ];
-
-    if (game.activePlayers.length <= 1) {
-      game.loser = game.activePlayers[0] || null;
-      game.phase = "gameover";
-      game.log = [
-        game.loser ? `😢 ${game.loser} is last — ${game.loser} LOSES!` : `${cur} wins!`,
-        ...game.log.slice(0, 19),
-      ];
-      await awardPointsToPlayers(roomCode);
-      return;
-    }
-
-    if (game.activePlayers.length === 2) beginFinalDuel(game);
-    const nextIdx = game.activePlayers.indexOf(nextName);
-    game.currentIdx = nextIdx >= 0 ? nextIdx : 0;
-    game.phase = "pass";
-    game.log = [
-      `Now ${game.activePlayers[game.currentIdx]}'s turn.`,
-      ...game.log.slice(0, 19),
-    ];
-    if (isOnlyBotsRemaining(game)) game.botOnlyMode = true;
+    await finishSet(game, cur, roomCode);
   } else if (duelIsFinished(game)) {
     await endDuelDraw(game, roomCode);
   } else {
@@ -1673,7 +1718,9 @@ async function doEliminatedPass(game, chitIdx, roomCode) {
   game.hands[elim] = game.hands[elim].filter((_, i) => i !== chitIdx);
   if (!game.lastPassedBy) game.lastPassedBy = {};
   game.lastPassedBy[elim] = chit;
-  game.hands[next] = [...game.hands[next], chit];
+  const leftoverSet = checkSet(game.hands[elim]);
+  const extras = leftoverSet ? takeSet(game.hands[elim], leftoverSet) : [...game.hands[elim]];
+  game.hands[next] = [...game.hands[next], chit, ...extras];
   game.log = [
     `${elim} passed last chit to ${next} and is eliminated! 🏆`,
     ...game.log.slice(0, 19),
@@ -1704,25 +1751,7 @@ async function doEliminatedPass(game, chitIdx, roomCode) {
   game.currentIdx = newNextIdx >= 0 ? newNextIdx : 0;
 
   if (setName) {
-    // Track make_sets quest
-    const room = rooms[roomCode];
-    if (room) {
-      const player = room.players.find((p) => p.name === next);
-      if (player && !player.isBot && player.userId) {
-        try {
-          await auth.updateQuestProgress(player.userId, "make_sets", 1);
-        } catch (error) {
-          console.error("Error updating make_sets quest:", error);
-        }
-      }
-    }
-
-    game.log = [
-      `🎉 ${next} also got 4 "${setName}" — SET! Must pass extra chit.`,
-      ...game.log.slice(0, 19),
-    ];
-    game.phase = "eliminated_pass";
-    game.justEliminated = next;
+    await finishSet(game, next, roomCode);
   } else if (duelIsFinished(game)) {
     await endDuelDraw(game, roomCode);
   } else {
