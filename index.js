@@ -1602,51 +1602,38 @@ async function doReceive(game, roomCode) {
       }
     }
 
-    if (game.activePlayers.length === 2) {
-      const other = game.activePlayers.find((p) => p !== cur);
+    const nextName =
+      game.activePlayers[(game.currentIdx + 1) % game.activePlayers.length];
+    game.hands[cur] = [];
+    game.eliminated = [...game.eliminated, cur];
+    game.activePlayers = game.activePlayers.filter((p) => p !== cur);
+    game.justEliminated = null;
+    game.pendingChit = null;
+    game.log = [
+      `🎉 ${cur} got 4 "${setName}" and wins!`,
+      ...game.log.slice(0, 19),
+    ];
+
+    if (game.activePlayers.length <= 1) {
+      game.loser = game.activePlayers[0] || null;
+      game.phase = "gameover";
       game.log = [
-        `🎉 ${cur} got 4 "${setName}" and wins!`,
+        game.loser ? `😢 ${game.loser} is last — ${game.loser} LOSES!` : `${cur} wins!`,
         ...game.log.slice(0, 19),
       ];
-      game.eliminated = [...game.eliminated, cur];
-      game.hands[cur] = [];
-      game.activePlayers = game.activePlayers.filter((p) => p !== cur);
-      game.loser = other;
-      game.phase = "gameover";
-      game.justEliminated = null;
       await awardPointsToPlayers(roomCode);
       return;
     }
 
+    if (game.activePlayers.length === 2) beginFinalDuel(game);
+    const nextIdx = game.activePlayers.indexOf(nextName);
+    game.currentIdx = nextIdx >= 0 ? nextIdx : 0;
+    game.phase = "pass";
     game.log = [
-      `🎉 ${cur} got 4 "${setName}" — SET! Must pass extra chit before leaving.`,
+      `Now ${game.activePlayers[game.currentIdx]}'s turn.`,
       ...game.log.slice(0, 19),
     ];
-    game.phase = "eliminated_pass";
-    game.justEliminated = cur;
-
-      // ✅ NEW: If human gets eliminated and only bots would remain, auto-complete their pass
-      const isHuman = !game.isBot[cur];
-      if (isHuman) {
-        // Check if after this human is eliminated, only bots remain
-        const remainingAfterElimination = game.activePlayers.filter(
-          (p) => p !== cur,
-        );
-        const onlyBotsWillRemain = remainingAfterElimination.every(
-          (p) => game.isBot[p],
-        );
-
-        if (onlyBotsWillRemain && remainingAfterElimination.length > 1) {
-          // Auto-pass for the human since only bots will remain
-          console.log(
-            `[Auto-Eliminate] Human ${cur} got SET. Only bots will remain. Auto-completing elimination...`,
-          );
-          const autoChitIdx = Math.floor(Math.random() * newHand.length); // Pick random chit
-          await doEliminatedPass(game, autoChitIdx, roomCode);
-          // Bot-only mode will be set in doEliminatedPass
-          return; // Exit early, doEliminatedPass handles everything
-        }
-      }
+    if (isOnlyBotsRemaining(game)) game.botOnlyMode = true;
   } else if (duelIsFinished(game)) {
     await endDuelDraw(game, roomCode);
   } else {
@@ -2137,7 +2124,10 @@ io.on("connection", (socket) => {
     const text = Array.from(raw).slice(0, 2).join("");
     if (!text) return;
     socket.join(roomId);
-    const who = name || playerName || socket.data.name;
+    const now = Date.now();
+    if (now - (socket.data.emoteAt || 0) < 800) return;
+    socket.data.emoteAt = now;
+    const who = socket.data.name;
     let player = room.players.find((p) => p.socketId === socket.id);
     if (!player && who) {
       player = room.players.find((p) => p.name === who);
@@ -2152,31 +2142,17 @@ io.on("connection", (socket) => {
       id: `${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       timestamp: Date.now(),
     };
-    if (room.game) {
-      const now = Date.now();
-      room.game.liveEmotes = [...(room.game.liveEmotes || []), payload]
-        .filter((item) => now - Number(String(item.id).split("-")[0]) < 4000)
-        .slice(-8);
-      room.game.log = [
-        `💬 ${payload.id}::${player.name}::${text}`,
-        ...room.game.log.slice(0, 19),
-      ];
-    }
     const sent = new Set();
     const deliver = (id) => {
       if (!id || sent.has(id)) return;
       sent.add(id);
       const live = io.sockets.sockets.get(id);
-      if (live) {
-        live.emit("player_emote", payload);
-        live.emit("emoji-received", payload);
-      }
+      if (live) live.emit("player_emote", payload);
     };
     room.players.forEach((pl) => deliver(pl.socketId));
     const joined = io.sockets.adapter.rooms.get(roomId);
     if (joined) joined.forEach((id) => deliver(id));
     deliver(socket.id);
-    if (room.game) broadcastGame(roomId);
   };
   socket.on("emote", onEmote);
   socket.on("send-emoji", onEmote);

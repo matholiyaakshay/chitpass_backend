@@ -89,8 +89,10 @@ async function getUserById(userId) {
             id: user.id,
             username: user.username,
             points: user.points,
-            gamesPlayed: user.games_played,
-            gamesWon: user.games_won
+            gamesPlayed: Number(user.games_played) || 0,
+            gamesWon: Number(user.wins ?? user.games_won) || 0,
+            wins: Number(user.wins ?? user.games_won) || 0,
+            games_played: Number(user.games_played) || 0
         };
     }
     return null;
@@ -128,7 +130,9 @@ async function awardPoints(userId, position, totalPlayers, override = null) {
         isTopFinish = !!override.isTopFinish;
     } else if (position !== 999 && pointsTable[totalPlayers] && pointsTable[totalPlayers][position - 1] !== undefined) {
         pointsToAdd = pointsTable[totalPlayers][position - 1];
-        if (position === 1) isWin = true;
+        // Last two places are not wins. 5 players: 1st, 2nd and 3rd win. A 2-player game counts 1st only.
+        if (totalPlayers <= 2) isWin = position === 1;
+        else isWin = position <= totalPlayers - 2;
         if (position <= 2) isTopFinish = true; // Top 2 finish
     }
 

@@ -2405,7 +2405,7 @@ async function getActiveCosmetics(userId) {
             si.emoji,
             si.css_class
         FROM user_equipped ue
-        JOIN shop_items si ON ue.item_id = si.id
+        JOIN shop_items si ON si.id = ue.shop_item_id
         WHERE ue.user_id = $1
     `, [String(userId)]);
 
