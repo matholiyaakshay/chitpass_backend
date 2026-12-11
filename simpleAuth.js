@@ -84,9 +84,60 @@ async function resetPassword(username, code, newPassword) {
     }
 }
 
+const USERNAME_MAX = 10;
+
+function checkUsername(raw) {
+    const name = String(raw || '').trim().replace(/\s+/g, ' ');
+    if (name.length < 3) return { error: 'Username needs at least 3 characters' };
+    if (name.length > USERNAME_MAX) return { error: `Username can be at most ${USERNAME_MAX} characters` };
+    if (!/^[A-Za-z0-9 _.]+$/.test(name)) return { error: 'Use only letters, numbers, space, _ or .' };
+    if (/^bot\s*\d*$/i.test(name)) return { error: 'That name is reserved' };
+    return { name };
+}
+
+async function changeUsername(userId, newUsername) {
+    const checked = checkUsername(newUsername);
+    if (checked.error) return { success: false, error: checked.error };
+    const name = checked.name;
+
+    try {
+        const taken = await pool.query(
+            'SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2 LIMIT 1',
+            [name, String(userId)]
+        );
+        if (taken.rows.length) return { success: false, error: 'Username already taken' };
+
+        const updated = await pool.query(
+            'UPDATE users SET username = $1, updated_at = NOW() WHERE id = $2 RETURNING id, username, points',
+            [name, String(userId)]
+        );
+        const user = updated.rows[0];
+        if (!user) return { success: false, error: 'User not found' };
+
+        const copies = [
+            'UPDATE friend_requests SET to_username = $1 WHERE to_user_id = $2',
+            'UPDATE tournament_participants SET username = $1 WHERE user_id = $2',
+            'UPDATE spectators SET username = $1 WHERE user_id = $2'
+        ];
+        for (const sql of copies) {
+            await pool.query(sql, [name, String(userId)]).catch(() => {});
+        }
+
+        const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '7d' });
+        return { success: true, token, user: { id: user.id, username: user.username, points: user.points } };
+    } catch (error) {
+        if (error.code === '23505') return { success: false, error: 'Username already taken' };
+        console.error('Change username error:', error);
+        return { success: false, error: 'Could not change username' };
+    }
+}
+
 // Register
 async function register(username, password) {
     try {
+        const checked = checkUsername(username);
+        if (checked.error) return { success: false, error: checked.error };
+        username = checked.name;
         // Check if user exists
         const existing = await userModel.getUserByUsername(username);
         if (existing) {
@@ -580,6 +631,7 @@ module.exports = {
     login,
     issueRecoveryCode,
     resetPassword,
+    changeUsername,
     verifyToken,
     getUserById,
     deductEntryFee,

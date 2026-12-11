@@ -98,6 +98,13 @@ app.post("/api/recovery-code", async (req, res) => {
   }
 });
 
+app.post("/api/username", async (req, res) => {
+  const token = req.headers.authorization?.split(" ")[1];
+  const decoded = token && auth.verifyToken(token);
+  if (!decoded) return res.json({ success: false, error: "Please log in again" });
+  res.json(await auth.changeUsername(decoded.id, req.body?.username));
+});
+
 app.post("/api/login", async (req, res) => {
   const { username, password } = req.body;
   const result = await auth.login(username, password);
