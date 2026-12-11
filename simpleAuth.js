@@ -89,6 +89,7 @@ async function getUserById(userId) {
             id: user.id,
             username: user.username,
             points: user.points,
+            gems: Number(user.gems) || 0,
             gamesPlayed: Number(user.games_played) || 0,
             gamesWon: Number(user.wins ?? user.games_won) || 0,
             wins: Number(user.wins ?? user.games_won) || 0,
