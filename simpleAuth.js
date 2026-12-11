@@ -1,9 +1,88 @@
 // backend/simpleAuth.js
 const bcrypt = require('bcrypt');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const userModel = require('./userModel');
+const pool = require('./db');
 
 const JWT_SECRET = 'chitgame-secret-key';
+
+// ── Password recovery codes ───────────────────────────────────────────────────
+// No email is stored, so a one-time recovery code is the way back into an account.
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+let recoveryColumnReady = null;
+const resetAttempts = new Map();
+
+function ensureRecoveryColumn() {
+    if (!recoveryColumnReady) {
+        recoveryColumnReady = pool
+            .query('ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_hash TEXT')
+            .catch((error) => {
+                recoveryColumnReady = null;
+                throw error;
+            });
+    }
+    return recoveryColumnReady;
+}
+
+function makeRecoveryCode() {
+    const bytes = crypto.randomBytes(10);
+    let code = '';
+    for (let i = 0; i < 10; i++) code += RECOVERY_ALPHABET[bytes[i] % RECOVERY_ALPHABET.length];
+    return `${code.slice(0, 5)}-${code.slice(5)}`;
+}
+
+function cleanRecoveryCode(code) {
+    return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+async function issueRecoveryCode(userId) {
+    await ensureRecoveryColumn();
+    const code = makeRecoveryCode();
+    const hash = await bcrypt.hash(cleanRecoveryCode(code), 10);
+    await pool.query('UPDATE users SET recovery_hash = $1 WHERE id = $2', [hash, String(userId)]);
+    return code;
+}
+
+async function resetPassword(username, code, newPassword) {
+    const name = String(username || '').trim();
+    if (!name || !code || !newPassword) {
+        return { success: false, error: 'Fill in username, recovery code and new password' };
+    }
+    if (String(newPassword).length < 6) {
+        return { success: false, error: 'Password must be at least 6 characters' };
+    }
+
+    const key = name.toLowerCase();
+    const now = Date.now();
+    const tries = (resetAttempts.get(key) || []).filter((t) => now - t < 15 * 60 * 1000);
+    if (tries.length >= 5) {
+        return { success: false, error: 'Too many tries. Wait 15 minutes and try again.' };
+    }
+    tries.push(now);
+    resetAttempts.set(key, tries);
+
+    try {
+        await ensureRecoveryColumn();
+        const res = await pool.query('SELECT id, recovery_hash FROM users WHERE username = $1', [name]);
+        const user = res.rows[0];
+        const ok = user?.recovery_hash
+            ? await bcrypt.compare(cleanRecoveryCode(code), user.recovery_hash)
+            : false;
+        if (!ok) {
+            return { success: false, error: 'Username or recovery code is wrong' };
+        }
+
+        const hashedPassword = await bcrypt.hash(String(newPassword), 10);
+        await pool.query('UPDATE users SET password = $1, updated_at = NOW() WHERE id = $2', [hashedPassword, String(user.id)]);
+        const recoveryCode = await issueRecoveryCode(user.id);
+        resetAttempts.delete(key);
+        return { success: true, recoveryCode };
+    } catch (error) {
+        console.error('Reset password error:', error);
+        return { success: false, error: 'Could not reset password' };
+    }
+}
 
 // Register
 async function register(username, password) {
@@ -23,9 +102,17 @@ async function register(username, password) {
             { expiresIn: '7d' }
         );
 
+        let recoveryCode = null;
+        try {
+            recoveryCode = await issueRecoveryCode(newUser.id);
+        } catch (error) {
+            console.error('Recovery code error:', error.message);
+        }
+
         return {
             success: true,
             token,
+            recoveryCode,
             user: {
                 id: newUser.id,
                 username: newUser.username,
@@ -491,6 +578,8 @@ async function initializeUserAchievements(userId) {
 module.exports = {
     register,
     login,
+    issueRecoveryCode,
+    resetPassword,
     verifyToken,
     getUserById,
     deductEntryFee,

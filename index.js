@@ -80,6 +80,24 @@ app.post("/api/register", async (req, res) => {
   res.json(result);
 });
 
+app.post("/api/forgot-password", async (req, res) => {
+  const { username, recoveryCode, newPassword } = req.body || {};
+  res.json(await auth.resetPassword(username, recoveryCode, newPassword));
+});
+
+app.post("/api/recovery-code", async (req, res) => {
+  const token = req.headers.authorization?.split(" ")[1];
+  const decoded = token && auth.verifyToken(token);
+  if (!decoded) return res.json({ success: false, error: "Please log in again" });
+  try {
+    const recoveryCode = await auth.issueRecoveryCode(decoded.id);
+    res.json({ success: true, recoveryCode });
+  } catch (error) {
+    console.error("Recovery code error:", error);
+    res.json({ success: false, error: "Could not create a recovery code" });
+  }
+});
+
 app.post("/api/login", async (req, res) => {
   const { username, password } = req.body;
   const result = await auth.login(username, password);
