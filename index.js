@@ -131,13 +131,13 @@ app.get("/api/user", async (req, res) => {
     // Get games played today
     const recentGames = await auth.getRecentGames(decoded.id, 100); // Get more to filter
     const today = new Date().toDateString();
-    const gamesToday = recentGames.filter((game) => {
+    const todayGames = recentGames.filter((game) => {
       const gameDate = new Date(game.created_at).toDateString();
       return gameDate === today;
-    }).length;
+    });
 
-    // Add gamesToday to user object
-    user.gamesToday = gamesToday;
+    user.gamesToday = todayGames.length;
+    user.winsToday = todayGames.filter((game) => Number(game.position) === 1).length;
 
     res.json({ success: true, user });
   } catch (error) {
@@ -1176,7 +1176,7 @@ async function beginQuickRoom(players) {
     io.to(code).emit("game_started");
     broadcastGame(code);
     await runAI(code);
-  }, 3000);
+  }, 5000);
 }
 
 function tryMatchPlayers() {
@@ -1190,6 +1190,7 @@ function broadcastQueueUpdate() {
   const queueData = matchmakingQueue.map((p) => ({
     username: p.username,
     userId: p.userId,
+    avatar: p.avatar,
   }));
 
   matchmakingQueue.forEach((p) => {

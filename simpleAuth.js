@@ -322,8 +322,8 @@ async function saveGameHistory(userId, position, totalPlayers, pointsEarned) {
 }
 
 // Get recent games for a user
-async function getRecentGames(userId) {
-    return await userModel.getRecentGames(userId, 10);
+async function getRecentGames(userId, limit = 10) {
+    return await userModel.getRecentGames(userId, limit);
 }
 
 // ── Ad Rewards Functions ──────────────────────────────────────────────────────
