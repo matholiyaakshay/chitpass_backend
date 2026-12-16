@@ -9,7 +9,9 @@ function symbolsFor(playerCount) {
   return SUITS.slice(0, count);
 }
 const TURN_MS = 20000;
-const REVEAL_MS = 1400;
+const REVEAL_MS = 2000;
+const HOLD_MS = 1500;
+const SETTLE_MS = 3000;
 
 function shuffle(arr) {
   const a = [...arr];
@@ -108,6 +110,8 @@ function initGame(playerNames, isBot) {
     submitted: {},
     market: [],
     marketHistory: [],
+    lastPick: null,
+    pendingWinner: null,
     warnings: [],
     turnId: 0,
     turnEndsAt: Date.now() + TURN_MS,
@@ -205,12 +209,48 @@ function startNextRound(game) {
   game.market = [];
   game.pickOrder = [];
   game.currentIdx = 0;
+  game.lastPick = null;
+  game.pendingWinner = null;
   game.warnings = warningsFor(game);
   bumpTurn(game);
   game.log = [
     `Round ${game.round}. ${game.firstPicker} picks first.`,
     ...game.log.slice(0, 19),
   ];
+}
+
+function beginHold(game) {
+  game.phase = "hold";
+  game.turnId = (game.turnId || 0) + 1;
+  game.turnEndsAt = Date.now() + HOLD_MS;
+}
+
+function beginSettle(game, winner) {
+  recordHistory(game);
+  game.phase = "settle";
+  game.pendingWinner = winner || null;
+  game.turnId = (game.turnId || 0) + 1;
+  game.turnEndsAt = Date.now() + SETTLE_MS;
+}
+
+function finishHold(game) {
+  if (!game || game.phase !== "hold") return false;
+  game.currentIdx += 1;
+  game.phase = "pick";
+  bumpTurn(game);
+  game.log = [`${game.pickOrder[game.currentIdx]} picks next.`, ...game.log.slice(0, 19)];
+  return true;
+}
+
+function finishSettle(game) {
+  if (!game || game.phase !== "settle") return false;
+  if (game.pendingWinner) {
+    rankPlayers(game, game.pendingWinner);
+    game.pendingWinner = null;
+    return true;
+  }
+  startNextRound(game);
+  return true;
 }
 
 function pickChit(game, name, marketIdx) {
@@ -226,26 +266,25 @@ function pickChit(game, name, marketIdx) {
 
   slot.takenBy = name;
   game.hands[name] = [...(game.hands[name] || []), slot.suit];
+  game.lastPick = { name, suit: slot.suit, from: slot.from, index: idx };
   game.warnings = warningsFor(game);
   game.log = [`${name} took a ${slot.suit} from the market.`, ...game.log.slice(0, 19)];
 
   const won = fourSuit(game.hands[name], game.suits);
   if (won) {
-    recordHistory(game);
-    rankPlayers(game, name);
+    beginSettle(game, name);
     game.log = [`${name} collected 4 ${won} chits and wins.`, ...game.log.slice(0, 19)];
     return { ok: true, won: true };
   }
 
   const done = game.market.every((item) => item.takenBy);
   if (done) {
-    recordHistory(game);
-    startNextRound(game);
+    beginSettle(game, null);
+    game.log = [`Round ${game.round} collected. Next round starts soon.`, ...game.log.slice(0, 19)];
     return { ok: true, won: false, nextRound: true };
   }
 
-  game.currentIdx += 1;
-  bumpTurn(game);
+  beginHold(game);
   return { ok: true, won: false };
 }
 
@@ -306,9 +345,13 @@ module.exports = {
   SUITS,
   TURN_MS,
   REVEAL_MS,
+  HOLD_MS,
+  SETTLE_MS,
   initGame,
   submitChit,
   beginPicks,
+  finishHold,
+  finishSettle,
   pickChit,
   botSubmitIndex,
   botPickIndex,

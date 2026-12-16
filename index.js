@@ -1655,6 +1655,22 @@ function armMarketClock(roomCode) {
       runAI(roomCode);
       return;
     }
+    if (live.game.phase === "hold") {
+      market.finishHold(live.game);
+      broadcastGame(roomCode);
+      runAI(roomCode);
+      return;
+    }
+    if (live.game.phase === "settle") {
+      market.finishSettle(live.game);
+      if (live.game.phase === "gameover") {
+        awardPointsToPlayers(roomCode).then(() => broadcastGame(roomCode));
+        return;
+      }
+      broadcastGame(roomCode);
+      runAI(roomCode);
+      return;
+    }
     if (live.game.phase === "submit") {
       live.game.playerNames.forEach((name) => {
         if (!live.game.submitted[name]) {
@@ -1922,7 +1938,7 @@ async function runMarketAI(roomCode) {
     broadcastGame(roomCode);
     return;
   }
-  if (game.phase === "reveal") {
+  if (game.phase === "reveal" || game.phase === "hold" || game.phase === "settle") {
     broadcastGame(roomCode);
     return;
   }
@@ -1937,7 +1953,7 @@ async function runMarketAI(roomCode) {
     return;
   }
 
-  const delay = game.botOnlyMode ? 180 : 900 + Math.floor(Math.random() * 700);
+  const delay = game.botOnlyMode ? 180 : 1100 + Math.floor(Math.random() * 500);
   setTimeout(async () => {
     const live = rooms[roomCode];
     if (!live?.game || live.game.phase === "gameover") return;
@@ -1958,7 +1974,7 @@ async function runMarketAI(roomCode) {
       return;
     }
     broadcastGame(roomCode);
-    if (g.phase !== "reveal") await runMarketAI(roomCode);
+    if (g.phase !== "reveal" && g.phase !== "hold" && g.phase !== "settle") await runMarketAI(roomCode);
   }, delay);
 }
 
