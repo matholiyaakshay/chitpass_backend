@@ -572,6 +572,10 @@ async function getActiveCosmetics(userId) {
     return await userModel.getActiveCosmetics(userId);
 }
 
+async function syncChitDesignCatalog() {
+    return await userModel.syncChitDesignCatalog();
+}
+
 // ── Daily Login Streak Functions ──────────────────────────────────────────────
 
 async function updateLoginStreak(userId) {
@@ -706,6 +710,7 @@ module.exports = {
     buyShopItem,
     equipItem,
     getActiveCosmetics,
+    syncChitDesignCatalog,
     // Daily Login Streak
     updateLoginStreak,
     getUserStreak,

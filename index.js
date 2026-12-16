@@ -3,6 +3,7 @@ const http = require("http");
 const { Server } = require("socket.io");
 const cors = require("cors");
 const auth = require("./simpleAuth"); // Now using PostgreSQL
+const market = require("./marketGame");
 
 const ENTRY_FEE = 20;
 const PRIZE_TABLE = {
@@ -1108,6 +1109,7 @@ async function beginQuickRoom(players) {
     isBot: false,
     userId: p.userId,
     avatar: p.avatar,
+    chitDesign: normalizeChitSkin(p.chitDesign),
   }));
   const bots = Array.from({ length: Math.max(0, 4 - humans.length) }, (_, i) => ({
     name: botSeatName(i),
@@ -1165,6 +1167,7 @@ async function beginQuickRoom(players) {
       avatars[p.name] = p.avatar || (p.isBot ? "🤖" : p.name?.[0] || "🙂");
     });
     room.game.avatars = avatars;
+    attachChitDesigns(room);
     room.started = true;
 
     if (!room.__activeCounted) {
@@ -1242,6 +1245,7 @@ function aiPickChitToPass(hand, avoidName) {
 }
 
 function initGame(playerNames, isBot) {
+  return market.initGame(playerNames, isBot);
   const deck = [];
   playerNames.forEach((name) => {
     for (let i = 0; i < 4; i++) deck.push(name);
@@ -1298,19 +1302,82 @@ function initGame(playerNames, isBot) {
   };
 }
 
+function normalizeChitSkin(raw) {
+  const text = String(raw || "classic")
+    .toLowerCase()
+    .replace(/^chit-/, "")
+    .replace(/^skin-/, "");
+  const aliases = {
+    gold: "royal",
+    neon: "ocean",
+    wood: "jade",
+    diamond: "crystal",
+    shadow: "midnight",
+    rainbow: "thunder",
+    ice: "crystal",
+    fire: "ember",
+    galaxy: "starlight",
+    holo: "lotus",
+  };
+  const allowed = new Set([
+    "classic",
+    "royal",
+    "midnight",
+    "ember",
+    "ocean",
+    "jade",
+    "starlight",
+    "lotus",
+    "thunder",
+    "crystal",
+  ]);
+  const id = aliases[text] || text;
+  return allowed.has(id) ? id : "classic";
+}
+
+async function resolvePlayerChitDesign(userId, clientDesign) {
+  if (clientDesign) return normalizeChitSkin(clientDesign);
+  if (!userId) return "classic";
+  try {
+    const cosmetics = await auth.getActiveCosmetics(userId);
+    return normalizeChitSkin(cosmetics?.chit_design?.css_class);
+  } catch {
+    return "classic";
+  }
+}
+
+function attachChitDesigns(room) {
+  if (!room?.game || !room.players) return;
+  const map = {};
+  room.players.forEach((p) => {
+    map[p.name] = normalizeChitSkin(p.chitDesign || (p.isBot ? "classic" : "classic"));
+  });
+  room.game.chitDesigns = map;
+}
+
 function publicState(game, viewerName) {
   const pub = {
     ...game,
     hands: {},
     pointsEarned: game.pointsEarned || {}, // Explicitly include pointsEarned
+    chitDesigns: game.chitDesigns || {},
   };
   game.playerNames.forEach((p) => {
     if (p === viewerName) {
       pub.hands[p] = game.hands[p];
     } else {
-      pub.hands[p] = game.hands[p].map(() => "?");
+      pub.hands[p] = (game.hands[p] || []).map(() => "?");
     }
   });
+  if (game.mode === "market") {
+    pub.market = market.publicMarket(game, viewerName);
+    pub.warnings = game.warnings || [];
+    pub.marketHistory = game.marketHistory || [];
+    pub.submitted = { ...(game.submitted || {}) };
+    pub.held = game.submissions?.[viewerName] || null;
+    pub.currentPlayer = game.phase === "pick" ? game.pickOrder?.[game.currentIdx] || null : null;
+    delete pub.submissions;
+  }
   console.log("Broadcasting game state with pointsEarned:", pub.pointsEarned);
   return pub;
 }
@@ -1567,6 +1634,45 @@ function broadcastGame(roomCode) {
       io.to(pl.socketId).emit("game_state", publicState(room.game, pl.name));
     }
   });
+  armMarketClock(roomCode);
+}
+
+function armMarketClock(roomCode) {
+  const room = rooms[roomCode];
+  if (!room?.game || room.game.mode !== "market") return;
+  const game = room.game;
+  if (room.marketTimer) clearTimeout(room.marketTimer);
+  if (game.phase === "gameover") return;
+  const token = game.turnId;
+  const phase = game.phase;
+  const wait = Math.max(200, (game.turnEndsAt || Date.now()) - Date.now());
+  room.marketTimer = setTimeout(() => {
+    const live = rooms[roomCode];
+    if (!live?.game || live.game.phase !== phase || live.game.turnId !== token) return;
+    if (live.game.phase === "reveal") {
+      market.beginPicks(live.game);
+      broadcastGame(roomCode);
+      runAI(roomCode);
+      return;
+    }
+    if (live.game.phase === "submit") {
+      live.game.playerNames.forEach((name) => {
+        if (!live.game.submitted[name]) {
+          market.submitChit(live.game, name, market.botSubmitIndex(live.game.hands[name] || []));
+        }
+      });
+    } else if (live.game.phase === "pick") {
+      const actor = live.game.pickOrder[live.game.currentIdx];
+      const idx = market.botPickIndex(live.game, actor);
+      if (idx >= 0) market.pickChit(live.game, actor, idx);
+    }
+    if (live.game.phase === "gameover") {
+      awardPointsToPlayers(roomCode).then(() => broadcastGame(roomCode));
+      return;
+    }
+    broadcastGame(roomCode);
+    runAI(roomCode);
+  }, wait);
 }
 
 function doPass(game, chitIdx) {
@@ -1808,8 +1914,60 @@ function isOnlyBotsRemaining(game) {
   );
 }
 
+async function runMarketAI(roomCode) {
+  const room = rooms[roomCode];
+  if (!room || !room.game) return;
+  const game = room.game;
+  if (game.phase === "gameover") {
+    broadcastGame(roomCode);
+    return;
+  }
+  if (game.phase === "reveal") {
+    broadcastGame(roomCode);
+    return;
+  }
+
+  const botToSubmit = game.phase === "submit"
+    ? game.playerNames.find((name) => game.isBot[name] && !game.submitted[name])
+    : null;
+  const picker = game.phase === "pick" ? game.pickOrder[game.currentIdx] : null;
+  const botToPick = picker && game.isBot[picker];
+  if (!botToSubmit && !botToPick) {
+    broadcastGame(roomCode);
+    return;
+  }
+
+  const delay = game.botOnlyMode ? 180 : 900 + Math.floor(Math.random() * 700);
+  setTimeout(async () => {
+    const live = rooms[roomCode];
+    if (!live?.game || live.game.phase === "gameover") return;
+    const g = live.game;
+    if (g.phase === "submit") {
+      const name = g.playerNames.find((player) => g.isBot[player] && !g.submitted[player]);
+      if (name) market.submitChit(g, name, market.botSubmitIndex(g.hands[name] || []));
+    } else if (g.phase === "pick") {
+      const actor = g.pickOrder[g.currentIdx];
+      if (actor && g.isBot[actor]) {
+        const idx = market.botPickIndex(g, actor);
+        if (idx >= 0) market.pickChit(g, actor, idx);
+      }
+    }
+    if (g.phase === "gameover") {
+      await awardPointsToPlayers(roomCode);
+      broadcastGame(roomCode);
+      return;
+    }
+    broadcastGame(roomCode);
+    if (g.phase !== "reveal") await runMarketAI(roomCode);
+  }, delay);
+}
+
 async function runAI(roomCode) {
   const room = rooms[roomCode];
+  if (room?.game?.mode === "market") {
+    await runMarketAI(roomCode);
+    return;
+  }
   if (!room || !room.game) return;
   const game = room.game;
   if (game.phase === "gameover") {
@@ -1928,7 +2086,7 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("join_queue", async ({ userId, username, avatar }) => {
+  socket.on("join_queue", async ({ userId, username, avatar, chitDesign }) => {
     // Update session on activity
     if (userId) {
       socket.data.userId = userId;
@@ -1946,11 +2104,14 @@ io.on("connection", (socket) => {
       return;
     }
 
+    const skin = await resolvePlayerChitDesign(userId, chitDesign);
+
     // Add to queue
     matchmakingQueue.push({
       userId,
       username,
       avatar,
+      chitDesign: skin,
       socketId: socket.id,
     });
 
@@ -1966,7 +2127,7 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("create_room", async ({ name, totalSeats, userId, avatar }, cb) => {
+  socket.on("create_room", async ({ name, totalSeats, userId, avatar, chitDesign }, cb) => {
     // Update session on activity
     if (userId) {
       socket.data.userId = userId;
@@ -1983,13 +2144,14 @@ io.on("connection", (socket) => {
         });
       }
     }
+    const skin = await resolvePlayerChitDesign(userId, chitDesign);
     const code = Math.random().toString(36).slice(2, 8).toUpperCase();
     rooms[code] = {
       code,
       totalSeats,
       host: name,
       started: false,
-      players: [{ name, socketId: socket.id, isBot: false, userId, avatar }],
+      players: [{ name, socketId: socket.id, isBot: false, userId, avatar, chitDesign: skin }],
       game: null,
     };
     socket.join(code);
@@ -1998,7 +2160,7 @@ io.on("connection", (socket) => {
     cb({ ok: true, code, players: rooms[code].players });
   });
 
-  socket.on("join_room", async ({ name, code, userId, avatar }, cb) => {
+  socket.on("join_room", async ({ name, code, userId, avatar, chitDesign }, cb) => {
     // Update session on activity
     if (userId) {
       socket.data.userId = userId;
@@ -2023,12 +2185,14 @@ io.on("connection", (socket) => {
       }
     }
 
+    const skin = await resolvePlayerChitDesign(userId, chitDesign);
     room.players.push({
       name,
       socketId: socket.id,
       isBot: false,
       userId,
       avatar,
+      chitDesign: skin,
     });
     socket.join(code);
     socket.data.room = code;
@@ -2122,6 +2286,10 @@ io.on("connection", (socket) => {
     }
     if (room.host !== socket.data.name)
       return cb({ ok: false, error: "Only host can start." });
+    const seats = room.totalSeats || 4;
+    if (seats < 3 || seats > 8) {
+      return cb({ ok: false, error: "A room needs 3 to 8 players." });
+    }
 
     for (const player of room.players) {
       if (!player.isBot && player.userId) {
@@ -2142,7 +2310,16 @@ io.on("connection", (socket) => {
         socketId: null,
         isBot: true,
         avatar: "🤖",
+        chitDesign: "classic",
       });
+    }
+
+    for (const player of room.players) {
+      if (!player.isBot && player.userId) {
+        player.chitDesign = await resolvePlayerChitDesign(player.userId, player.chitDesign);
+      } else if (player.isBot) {
+        player.chitDesign = "classic";
+      }
     }
 
     const playerNames = room.players.map((p) => p.name);
@@ -2157,6 +2334,7 @@ io.on("connection", (socket) => {
       avatars[p.name] = p.avatar || (p.isBot ? "🤖" : p.name?.[0] || "🙂");
     });
     room.game.avatars = avatars;
+    attachChitDesigns(room);
     room.started = true;
 
     if (!room.__activeCounted) {
@@ -2326,9 +2504,33 @@ io.on("connection", (socket) => {
     beginQuickRoom(players);
   });
 
+  socket.on("action_submit", ({ code, chitIdx }) => {
+    const room = rooms[code];
+    if (!room?.game || room.game.mode !== "market") return;
+    const result = market.submitChit(room.game, socket.data.name, chitIdx);
+    if (!result.ok) return;
+    broadcastGame(code);
+    runAI(code);
+  });
+
+  socket.on("action_pick", ({ code, marketIdx }) => {
+    const room = rooms[code];
+    if (!room?.game || room.game.mode !== "market") return;
+    const result = market.pickChit(room.game, socket.data.name, marketIdx);
+    if (!result.ok) return;
+    if (room.game.phase === "gameover") {
+      awardPointsToPlayers(code).then(() => {
+        broadcastGame(code);
+      });
+      return;
+    }
+    broadcastGame(code);
+    runAI(code);
+  });
+
   socket.on("action_pass", ({ code, chitIdx }) => {
     const room = rooms[code];
-    if (!room || !room.game) return;
+    if (!room || !room.game || room.game.mode === "market") return;
     const game = room.game;
     const name = socket.data.name;
 
@@ -2384,7 +2586,7 @@ io.on("connection", (socket) => {
 
   socket.on("action_receive", async ({ code }) => {
     const room = rooms[code];
-    if (!room || !room.game) return;
+    if (!room || !room.game || room.game.mode === "market") return;
     const game = room.game;
     const name = socket.data.name;
     if (game.phase !== "receive") return;
@@ -2795,8 +2997,13 @@ app.post("/api/achievements/progress", async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3002;
-server.listen(PORT, () => {
+server.listen(PORT, async () => {
   console.log(`✅ Server running on port ${PORT}`);
   console.log(`✅ Socket.IO configured with transports:`, io.engine.opts.transports);
   console.log(`✅ CORS origins:`, io.engine.opts.cors.origin);
+  try {
+    await auth.syncChitDesignCatalog();
+  } catch (error) {
+    console.error("Chit design sync error:", error.message);
+  }
 });

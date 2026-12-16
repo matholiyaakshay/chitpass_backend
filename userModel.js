@@ -2231,6 +2231,69 @@ async function initializeUserAchievements(userId) {
 // SHOP SYSTEM FUNCTIONS
 // ═══════════════════════════════════════════════════════════════
 
+const CHIT_DESIGN_CATALOG = [
+    { name: 'Table Classic', description: 'Original player pattern only · free', price: 0, css_class: 'classic', rarity: 'common' },
+    { name: 'Emerald Felt', description: 'Green felt plate · gold wave corners', price: 80, css_class: 'jade', rarity: 'rare' },
+    { name: 'Sapphire Tide', description: 'Deep blue plate · gold flowing lines', price: 90, css_class: 'ocean', rarity: 'rare' },
+    { name: 'Royal Stripe', description: 'Purple satin stripes · violet glow edge', price: 100, css_class: 'midnight', rarity: 'rare' },
+    { name: 'Polished Wood', description: 'Warm wood grain · copper frame', price: 110, css_class: 'lotus', rarity: 'epic' },
+    { name: 'Midnight Gold', description: 'Charcoal plate · sharp gold corner bands', price: 120, css_class: 'royal', rarity: 'epic' },
+    { name: 'Ruby Court', description: 'Deep red felt · gold ribbons + suits', price: 130, css_class: 'ember', rarity: 'epic' },
+    { name: 'Parchment Deck', description: 'Cream paper · soft suit watermark', price: 140, css_class: 'crystal', rarity: 'epic' },
+    { name: 'Prism Teal', description: 'Faceted teal · gold diagonal bands', price: 160, css_class: 'starlight', rarity: 'legendary' },
+    { name: 'Cosmic Neon', description: 'Star field · neon purple & blue streaks', price: 180, css_class: 'thunder', rarity: 'legendary' },
+];
+
+/**
+ * Replace old chit designs with the new catalog (safe to run on every boot).
+ */
+async function syncChitDesignCatalog() {
+    try {
+        await pool.query(`UPDATE shop_items SET is_active = false WHERE item_type = 'chit_design'`);
+        for (const item of CHIT_DESIGN_CATALOG) {
+            const found = await pool.query(
+                `SELECT id FROM shop_items WHERE item_type = 'chit_design' AND css_class = $1 LIMIT 1`,
+                [item.css_class]
+            );
+            if (found.rows[0]) {
+                await pool.query(
+                    `UPDATE shop_items
+                     SET name = $1, description = $2, price_gems = $3, is_active = true, emoji = NULL
+                     WHERE id = $4`,
+                    [item.name, item.description, item.price, found.rows[0].id]
+                );
+            } else {
+                await pool.query(
+                    `INSERT INTO shop_items (name, description, price_gems, item_type, css_class, is_active)
+                     VALUES ($1, $2, $3, 'chit_design', $4, true)`,
+                    [item.name, item.description, item.price, item.css_class]
+                );
+            }
+        }
+        // Free Classic for every player who does not own it yet
+        const classic = await pool.query(
+            `SELECT id FROM shop_items WHERE item_type = 'chit_design' AND css_class = 'classic' AND is_active = true LIMIT 1`
+        );
+        if (classic.rows[0]) {
+            await pool.query(
+                `INSERT INTO user_items (user_id, shop_item_id)
+                 SELECT u.id::text, $1
+                 FROM users u
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM user_items ui
+                   WHERE ui.user_id = u.id::text AND ui.shop_item_id = $1
+                 )`,
+                [classic.rows[0].id]
+            );
+        }
+        console.log('✅ Chit design catalog synced');
+        return true;
+    } catch (error) {
+        console.error('Chit design catalog sync failed:', error.message);
+        return false;
+    }
+}
+
 /**
  * Get all shop items
  */
@@ -2517,7 +2580,8 @@ module.exports = {
     getUserItems,
     buyShopItem,
     equipItem,
-    getActiveCosmetics
+    getActiveCosmetics,
+    syncChitDesignCatalog
 };
 
 
