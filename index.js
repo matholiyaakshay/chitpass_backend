@@ -3,7 +3,6 @@ const http = require("http");
 const { Server } = require("socket.io");
 const cors = require("cors");
 const auth = require("./simpleAuth"); // Now using PostgreSQL
-const market = require("./marketGame");
 
 const ENTRY_FEE = 20;
 const PRIZE_TABLE = {
@@ -41,7 +40,7 @@ app.use(
 
 // Health check endpoint for monitoring
 app.get("/health", (req, res) => {
-  res.json({ status: "ok", timestamp: new Date().toISOString() });
+  res.json({ status: "ok", timestamp: new Date().toISOString(), rules: "pass-to-next" });
 });
 
 // Socket.IO test page (useful for debugging)
@@ -1245,7 +1244,6 @@ function aiPickChitToPass(hand, avoidName) {
 }
 
 function initGame(playerNames, isBot) {
-  return market.initGame(playerNames, isBot);
   const deck = [];
   playerNames.forEach((name) => {
     for (let i = 0; i < 4; i++) deck.push(name);
@@ -1369,15 +1367,6 @@ function publicState(game, viewerName) {
       pub.hands[p] = (game.hands[p] || []).map(() => "?");
     }
   });
-  if (game.mode === "market") {
-    pub.market = market.publicMarket(game, viewerName);
-    pub.warnings = game.warnings || [];
-    pub.marketHistory = game.marketHistory || [];
-    pub.submitted = { ...(game.submitted || {}) };
-    pub.held = game.submissions?.[viewerName] || null;
-    pub.currentPlayer = game.phase === "pick" ? game.pickOrder?.[game.currentIdx] || null : null;
-    delete pub.submissions;
-  }
   console.log("Broadcasting game state with pointsEarned:", pub.pointsEarned);
   return pub;
 }
@@ -1634,45 +1623,6 @@ function broadcastGame(roomCode) {
       io.to(pl.socketId).emit("game_state", publicState(room.game, pl.name));
     }
   });
-  armMarketClock(roomCode);
-}
-
-function armMarketClock(roomCode) {
-  const room = rooms[roomCode];
-  if (!room?.game || room.game.mode !== "market") return;
-  const game = room.game;
-  if (room.marketTimer) clearTimeout(room.marketTimer);
-  if (game.phase === "gameover") return;
-  const token = game.turnId;
-  const phase = game.phase;
-  const wait = Math.max(200, (game.turnEndsAt || Date.now()) - Date.now());
-  room.marketTimer = setTimeout(() => {
-    const live = rooms[roomCode];
-    if (!live?.game || live.game.phase !== phase || live.game.turnId !== token) return;
-    if (live.game.phase === "reveal") {
-      market.beginPicks(live.game);
-      broadcastGame(roomCode);
-      runAI(roomCode);
-      return;
-    }
-    if (live.game.phase === "submit") {
-      live.game.playerNames.forEach((name) => {
-        if (!live.game.submitted[name]) {
-          market.submitChit(live.game, name, market.botSubmitIndex(live.game.hands[name] || []));
-        }
-      });
-    } else if (live.game.phase === "pick") {
-      const actor = live.game.pickOrder[live.game.currentIdx];
-      const idx = market.botPickIndex(live.game, actor);
-      if (idx >= 0) market.pickChit(live.game, actor, idx);
-    }
-    if (live.game.phase === "gameover") {
-      awardPointsToPlayers(roomCode).then(() => broadcastGame(roomCode));
-      return;
-    }
-    broadcastGame(roomCode);
-    runAI(roomCode);
-  }, wait);
 }
 
 function doPass(game, chitIdx) {
@@ -1914,60 +1864,8 @@ function isOnlyBotsRemaining(game) {
   );
 }
 
-async function runMarketAI(roomCode) {
-  const room = rooms[roomCode];
-  if (!room || !room.game) return;
-  const game = room.game;
-  if (game.phase === "gameover") {
-    broadcastGame(roomCode);
-    return;
-  }
-  if (game.phase === "reveal") {
-    broadcastGame(roomCode);
-    return;
-  }
-
-  const botToSubmit = game.phase === "submit"
-    ? game.playerNames.find((name) => game.isBot[name] && !game.submitted[name])
-    : null;
-  const picker = game.phase === "pick" ? game.pickOrder[game.currentIdx] : null;
-  const botToPick = picker && game.isBot[picker];
-  if (!botToSubmit && !botToPick) {
-    broadcastGame(roomCode);
-    return;
-  }
-
-  const delay = game.botOnlyMode ? 180 : 900 + Math.floor(Math.random() * 700);
-  setTimeout(async () => {
-    const live = rooms[roomCode];
-    if (!live?.game || live.game.phase === "gameover") return;
-    const g = live.game;
-    if (g.phase === "submit") {
-      const name = g.playerNames.find((player) => g.isBot[player] && !g.submitted[player]);
-      if (name) market.submitChit(g, name, market.botSubmitIndex(g.hands[name] || []));
-    } else if (g.phase === "pick") {
-      const actor = g.pickOrder[g.currentIdx];
-      if (actor && g.isBot[actor]) {
-        const idx = market.botPickIndex(g, actor);
-        if (idx >= 0) market.pickChit(g, actor, idx);
-      }
-    }
-    if (g.phase === "gameover") {
-      await awardPointsToPlayers(roomCode);
-      broadcastGame(roomCode);
-      return;
-    }
-    broadcastGame(roomCode);
-    if (g.phase !== "reveal") await runMarketAI(roomCode);
-  }, delay);
-}
-
 async function runAI(roomCode) {
   const room = rooms[roomCode];
-  if (room?.game?.mode === "market") {
-    await runMarketAI(roomCode);
-    return;
-  }
   if (!room || !room.game) return;
   const game = room.game;
   if (game.phase === "gameover") {
@@ -2286,10 +2184,6 @@ io.on("connection", (socket) => {
     }
     if (room.host !== socket.data.name)
       return cb({ ok: false, error: "Only host can start." });
-    const seats = room.totalSeats || 4;
-    if (seats < 3 || seats > 8) {
-      return cb({ ok: false, error: "A room needs 3 to 8 players." });
-    }
 
     for (const player of room.players) {
       if (!player.isBot && player.userId) {
@@ -2504,33 +2398,9 @@ io.on("connection", (socket) => {
     beginQuickRoom(players);
   });
 
-  socket.on("action_submit", ({ code, chitIdx }) => {
-    const room = rooms[code];
-    if (!room?.game || room.game.mode !== "market") return;
-    const result = market.submitChit(room.game, socket.data.name, chitIdx);
-    if (!result.ok) return;
-    broadcastGame(code);
-    runAI(code);
-  });
-
-  socket.on("action_pick", ({ code, marketIdx }) => {
-    const room = rooms[code];
-    if (!room?.game || room.game.mode !== "market") return;
-    const result = market.pickChit(room.game, socket.data.name, marketIdx);
-    if (!result.ok) return;
-    if (room.game.phase === "gameover") {
-      awardPointsToPlayers(code).then(() => {
-        broadcastGame(code);
-      });
-      return;
-    }
-    broadcastGame(code);
-    runAI(code);
-  });
-
   socket.on("action_pass", ({ code, chitIdx }) => {
     const room = rooms[code];
-    if (!room || !room.game || room.game.mode === "market") return;
+    if (!room || !room.game) return;
     const game = room.game;
     const name = socket.data.name;
 
@@ -2586,7 +2456,7 @@ io.on("connection", (socket) => {
 
   socket.on("action_receive", async ({ code }) => {
     const room = rooms[code];
-    if (!room || !room.game || room.game.mode === "market") return;
+    if (!room || !room.game) return;
     const game = room.game;
     const name = socket.data.name;
     if (game.phase !== "receive") return;
