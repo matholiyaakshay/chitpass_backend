@@ -7,9 +7,9 @@ const { gameConfig } = require("./gameConfig");
 const marketEngine = require("./gameEngine");
 
 const ENTRY_FEE = 20;
-// GAME_MODE=classic keeps pass-to-next. Default is market (Market Mind).
+// Default is classic pass-to-next. Set GAME_MODE=market only to enable Market Mind.
 const DEFAULT_GAME_MODE =
-  process.env.GAME_MODE === "classic" ? "classic" : gameConfig.DEFAULT_GAME_MODE;
+  process.env.GAME_MODE === "market" ? "market" : gameConfig.DEFAULT_GAME_MODE;
 const PRIZE_TABLE = {
   2: [30, 5],
   3: [28, 16, 5],
@@ -1135,7 +1135,7 @@ async function beginQuickRoom(players) {
     players: [...humans, ...bots],
     game: null,
     isQuickMatch: true,
-    gameMode: "market",
+    gameMode: "classic",
   };
 
   humans.forEach((p) => {
@@ -1259,7 +1259,7 @@ function aiPickChitToPass(hand, avoidName) {
 
 function resolveRoomMode(room) {
   const mode = room?.gameMode || DEFAULT_GAME_MODE;
-  return mode === "classic" ? "classic" : "market";
+  return mode === "market" ? "market" : "classic";
 }
 
 function resolveVariant(room, players) {
@@ -2190,9 +2190,9 @@ io.on("connection", (socket) => {
       gameConfig.MIN_PLAYERS,
       Math.min(gameConfig.MAX_PLAYERS, Number(totalSeats) || gameConfig.DEFAULT_PLAYERS),
     );
-    // Explicit client mode wins; otherwise env GAME_MODE (classic|market).
+    // Default classic pass-to-next. Client may opt into market explicitly.
     const mode =
-      gameMode === "classic" || gameMode === "market" ? gameMode : DEFAULT_GAME_MODE;
+      gameMode === "market" ? "market" : gameMode === "classic" ? "classic" : DEFAULT_GAME_MODE;
     const roomVariant =
       variant === "easy" || variant === "pro" || variant === "normal" ? variant : "normal";
     const skin = await resolvePlayerChitDesign(userId, chitDesign);

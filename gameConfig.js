@@ -3,11 +3,11 @@
 const CHIT_TYPES = ["Heart", "Spade", "Club", "Diamond", "Star", "Crown"];
 
 const gameConfig = {
-  // classic = old pass-to-next. market = Market Mind.
-  DEFAULT_GAME_MODE: process.env.GAME_MODE === "classic" ? "classic" : "market",
+  // classic = pass-to-next (default). market = Market Mind (opt-in via GAME_MODE=market).
+  DEFAULT_GAME_MODE: process.env.GAME_MODE === "market" ? "market" : "classic",
 
   MIN_PLAYERS: 3,
-  MAX_PLAYERS: 5,
+  MAX_PLAYERS: 8,
   DEFAULT_PLAYERS: 4,
   QUICK_MATCH_PLAYERS: 4,
 
