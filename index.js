@@ -2066,11 +2066,11 @@ async function runAI(roomCode) {
   }
 
   const passing = game.phase === "pass" || game.phase === "eliminated_pass";
-  const thinkMs = 2000 + Math.floor(Math.random() * 1001);
-  // Receive delay stays long enough for the travel animation to finish on clients.
-  const receiveMs = game.botOnlyMode ? 700 : 1100;
+  const thinkMs = 2200 + Math.floor(Math.random() * 900);
+  // Keep receive delay longer than client travel anim (~2.1s) so players can follow the pass.
+  const receiveMs = game.botOnlyMode ? 1600 : 2400;
   const aiDelay = game.botOnlyMode
-    ? (passing ? 400 : receiveMs)
+    ? (passing ? 700 : receiveMs)
     : passing
       ? thinkMs
       : receiveMs;
