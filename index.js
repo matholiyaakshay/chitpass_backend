@@ -1835,36 +1835,6 @@ function doPass(game, chitIdx) {
   return true;
 }
 
-/** Keep selected chit; end turn; advance to next player. No transfer. */
-function doHold(game, chitIdx) {
-  if (game.phase !== "pass") return false;
-  if (game.finalDuel) return false; // final duel requires real passes
-  const cur = game.activePlayers[game.currentIdx];
-  if (!game.hands[cur] || chitIdx == null || chitIdx < 0 || chitIdx >= game.hands[cur].length) {
-    return false;
-  }
-  // Validate selection exists but do not remove or duplicate the chit.
-  if (!game.hands[cur][chitIdx]) return false;
-
-  game.pendingChit = null;
-  game.pendingFrom = null;
-  game.pendingTo = null;
-  game.selectedChit = null;
-  recordTurnEvent(game, { type: "hold", from: cur });
-  game.log = [`${cur} chose to HOLD.`, ...game.log.slice(0, 19)];
-  noteRoundPass(game, cur);
-
-  const nextIdx = (game.currentIdx + 1) % game.activePlayers.length;
-  game.currentIdx = nextIdx;
-  game.phase = "pass";
-
-  // HOLD cannot create a new SET by itself; still re-check for safety.
-  if (checkSet(game.hands[cur] || [])) {
-    return { ok: true, needSetCheck: cur };
-  }
-  return { ok: true };
-}
-
 function takeSet(hand, setName) {
   const extras = [];
   let removed = 0;
@@ -2097,7 +2067,13 @@ async function runAI(roomCode) {
 
   const passing = game.phase === "pass" || game.phase === "eliminated_pass";
   const thinkMs = 2000 + Math.floor(Math.random() * 1001);
-  const aiDelay = game.botOnlyMode ? 150 : passing ? thinkMs : 900;
+  // Receive delay stays long enough for the travel animation to finish on clients.
+  const receiveMs = game.botOnlyMode ? 700 : 1100;
+  const aiDelay = game.botOnlyMode
+    ? (passing ? 400 : receiveMs)
+    : passing
+      ? thinkMs
+      : receiveMs;
 
   setTimeout(async () => {
     const r = rooms[roomCode];
@@ -2137,22 +2113,28 @@ async function runAI(roomCode) {
     if (g.phase === "pass") {
       const cur = g.activePlayers[g.currentIdx];
       doPass(g, aiPickChitToPass(g.hands[cur], g.lastPassedBy?.[cur]));
-      if (duelIsFinished(g)) await doReceive(g, roomCode);
+      // Broadcast every bot PASS so clients see travel + history (not only first/last).
+      broadcastGame(roomCode);
+      if (duelIsFinished(g)) {
+        await doReceive(g, roomCode);
+        broadcastGame(roomCode);
+      }
     } else if (g.phase === "receive") {
       await doReceive(g, roomCode);
+      broadcastGame(roomCode);
     } else if (g.phase === "eliminated_pass") {
       await doEliminatedPass(
         g,
         aiPickChitToPass(g.hands[g.justEliminated], g.lastPassedBy?.[g.justEliminated]),
         roomCode,
       );
+      broadcastGame(roomCode);
     }
 
-    // ✅ FIXED: Continue AI loop if still needed
+    // Continue AI loop if still needed (next think delay lets travel anim play)
     if (g.phase !== "gameover") {
       await runAI(roomCode);
     } else {
-      // Game ended, make sure to broadcast final state
       broadcastGame(roomCode);
     }
   }, aiDelay);
@@ -2705,26 +2687,7 @@ io.on("connection", (socket) => {
     runAI(code);
   });
 
-  socket.on("action_hold", async ({ code, chitIdx }) => {
-    const room = rooms[code];
-    if (!room || !room.game || room.game.mode === "market") return;
-    const game = room.game;
-    const name = socket.data.name;
-    if (game.phase !== "pass") return;
-    const cur = game.activePlayers[game.currentIdx];
-    if (cur !== name) return;
-    if (chitIdx === null || chitIdx === undefined || chitIdx < 0) return;
-    if (chitIdx >= (game.hands[cur] || []).length) return;
-
-    const result = doHold(game, chitIdx);
-    if (!result || !result.ok) return;
-
-    if (result.needSetCheck) {
-      await finishSet(game, result.needSetCheck, code);
-    }
-    broadcastGame(code);
-    runAI(code);
-  });
+  // HOLD removed — every turn must PASS.
 
   socket.on("action_receive", async ({ code }) => {
     const room = rooms[code];
