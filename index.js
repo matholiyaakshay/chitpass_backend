@@ -1340,6 +1340,12 @@ function initClassicGame(playerNames, isBot) {
       : {},
     tie: false,
     tiedPlayers: [],
+    // Public PASS/HOLD feed (safe for all clients)
+    lastAction: null,
+    currentRoundEvents: [],
+    passHistory: [], // last 3 completed rounds
+    pendingFrom: null,
+    pendingTo: null,
   };
 }
 
@@ -1414,8 +1420,15 @@ function publicState(game, viewerName) {
   const pub = {
     ...game,
     hands: {},
-    pointsEarned: game.pointsEarned || {}, // Explicitly include pointsEarned
+    pointsEarned: game.pointsEarned || {},
     chitDesigns: game.chitDesigns || {},
+    // Public feed — never includes private hand contents beyond the single pending pass
+    lastAction: game.lastAction || null,
+    passHistory: game.passHistory || [],
+    currentRoundEvents: game.currentRoundEvents || [],
+    pendingChit: game.pendingChit || null,
+    pendingFrom: game.pendingFrom || null,
+    pendingTo: game.pendingTo || null,
   };
   game.playerNames.forEach((p) => {
     if (p === viewerName) {
@@ -1424,7 +1437,6 @@ function publicState(game, viewerName) {
       pub.hands[p] = (game.hands[p] || []).map(() => "?");
     }
   });
-  console.log("Broadcasting game state with pointsEarned:", pub.pointsEarned);
   return pub;
 }
 
@@ -1633,12 +1645,28 @@ function emitTableReady(roomCode) {
   });
 }
 
+function recordTurnEvent(game, event) {
+  const entry = { ...event, at: Date.now() };
+  if (!Array.isArray(game.currentRoundEvents)) game.currentRoundEvents = [];
+  game.currentRoundEvents.push(entry);
+  game.lastAction = entry;
+}
+
+function archiveCompletedRound(game) {
+  const roundNum = game.turnCount || 1;
+  const events = Array.isArray(game.currentRoundEvents) ? [...game.currentRoundEvents] : [];
+  const archived = { round: roundNum, events };
+  game.passHistory = [archived, ...(game.passHistory || [])].slice(0, 3);
+  game.currentRoundEvents = [];
+}
+
 function noteRoundPass(game, passer) {
   if (!passer) return;
   if (!Array.isArray(game.roundPassed)) game.roundPassed = [];
   if (!game.roundPassed.includes(passer)) game.roundPassed.push(passer);
   const stillIn = game.activePlayers.every((name) => game.roundPassed.includes(name));
   if (stillIn && game.activePlayers.length > 0) {
+    archiveCompletedRound(game);
     game.turnCount = (game.turnCount || 1) + 1;
     game.roundPassed = [];
   }
@@ -1776,13 +1804,13 @@ function doPass(game, chitIdx) {
       `doPass error: Invalid hand or chitIdx. cur=${cur}, chitIdx=${chitIdx}, hand=`,
       game.hands[cur],
     );
-    return;
+    return false;
   }
 
   const chit = game.hands[cur][chitIdx];
   if (!chit) {
     console.error(`doPass error: Chit is undefined at index ${chitIdx}`);
-    return;
+    return false;
   }
 
   game.hands[cur] = game.hands[cur].filter((_, i) => i !== chitIdx);
@@ -1793,14 +1821,48 @@ function doPass(game, chitIdx) {
   if (!game.lastPassedBy) game.lastPassedBy = {};
   game.lastPassedBy[cur] = chit;
   game.pendingChit = chit;
+  game.pendingFrom = cur;
+  game.pendingTo = next;
   game.selectedChit = null;
   game.phase = "receive";
   game.currentIdx = nextIdx;
+  recordTurnEvent(game, { type: "pass", from: cur, to: next, chit });
   game.log = [
-    `${cur} passed a chit face-down to ${next}.`,
+    `${cur} passed "${chit}" to ${next}.`,
     ...game.log.slice(0, 19),
   ];
   noteRoundPass(game, cur);
+  return true;
+}
+
+/** Keep selected chit; end turn; advance to next player. No transfer. */
+function doHold(game, chitIdx) {
+  if (game.phase !== "pass") return false;
+  if (game.finalDuel) return false; // final duel requires real passes
+  const cur = game.activePlayers[game.currentIdx];
+  if (!game.hands[cur] || chitIdx == null || chitIdx < 0 || chitIdx >= game.hands[cur].length) {
+    return false;
+  }
+  // Validate selection exists but do not remove or duplicate the chit.
+  if (!game.hands[cur][chitIdx]) return false;
+
+  game.pendingChit = null;
+  game.pendingFrom = null;
+  game.pendingTo = null;
+  game.selectedChit = null;
+  recordTurnEvent(game, { type: "hold", from: cur });
+  game.log = [`${cur} chose to HOLD.`, ...game.log.slice(0, 19)];
+  noteRoundPass(game, cur);
+
+  const nextIdx = (game.currentIdx + 1) % game.activePlayers.length;
+  game.currentIdx = nextIdx;
+  game.phase = "pass";
+
+  // HOLD cannot create a new SET by itself; still re-check for safety.
+  if (checkSet(game.hands[cur] || [])) {
+    return { ok: true, needSetCheck: cur };
+  }
+  return { ok: true };
 }
 
 function takeSet(hand, setName) {
@@ -1894,9 +1956,12 @@ async function finishSet(game, playerName, roomCode) {
 async function doReceive(game, roomCode) {
   const cur = game.activePlayers[game.currentIdx];
   if (!game.pendingChit) return;
-  const newHand = [...(game.hands[cur] || []), game.pendingChit];
+  const received = game.pendingChit;
+  const newHand = [...(game.hands[cur] || []), received];
   game.hands[cur] = newHand;
   game.pendingChit = null;
+  game.pendingFrom = null;
+  game.pendingTo = null;
   const setName = checkSet(newHand);
 
   if (setName) {
@@ -1908,7 +1973,7 @@ async function doReceive(game, roomCode) {
     const nextName =
       game.activePlayers[(game.currentIdx + 1) % game.activePlayers.length];
     game.log = [
-      `${cur} received chit. Must pass one to ${nextName}.`,
+      `${cur} received "${received}". Must pass one to ${nextName}.`,
       ...game.log.slice(0, 19),
     ];
   }
@@ -1940,11 +2005,12 @@ async function doEliminatedPass(game, chitIdx, roomCode) {
   game.hands[elim] = game.hands[elim].filter((_, i) => i !== chitIdx);
   if (!game.lastPassedBy) game.lastPassedBy = {};
   game.lastPassedBy[elim] = chit;
+  recordTurnEvent(game, { type: "pass", from: elim, to: next, chit });
   const leftoverSet = checkSet(game.hands[elim]);
   const extras = leftoverSet ? takeSet(game.hands[elim], leftoverSet) : [...game.hands[elim]];
   game.hands[next] = [...game.hands[next], chit, ...extras];
   game.log = [
-    `${elim} passed last chit to ${next} and is eliminated! 🏆`,
+    `${elim} passed "${chit}" to ${next} and is eliminated! 🏆`,
     ...game.log.slice(0, 19),
   ];
 
@@ -2607,7 +2673,7 @@ io.on("connection", (socket) => {
         return;
       }
 
-      doPass(game, chitIdx);
+      if (!doPass(game, chitIdx)) return;
       if (duelIsFinished(game)) {
         (async () => {
           await doReceive(game, code);
@@ -2635,6 +2701,27 @@ io.on("connection", (socket) => {
       return;
     } else return;
 
+    broadcastGame(code);
+    runAI(code);
+  });
+
+  socket.on("action_hold", async ({ code, chitIdx }) => {
+    const room = rooms[code];
+    if (!room || !room.game || room.game.mode === "market") return;
+    const game = room.game;
+    const name = socket.data.name;
+    if (game.phase !== "pass") return;
+    const cur = game.activePlayers[game.currentIdx];
+    if (cur !== name) return;
+    if (chitIdx === null || chitIdx === undefined || chitIdx < 0) return;
+    if (chitIdx >= (game.hands[cur] || []).length) return;
+
+    const result = doHold(game, chitIdx);
+    if (!result || !result.ok) return;
+
+    if (result.needSetCheck) {
+      await finishSet(game, result.needSetCheck, code);
+    }
     broadcastGame(code);
     runAI(code);
   });
