@@ -29,7 +29,7 @@ const gameConfig = {
 
   TIMERS_MS: {
     SECRET_SELECT: 20000,
-    MARKET_REVEAL: 1400,
+    MARKET_REVEAL: 2500,
     DRAFT_TURN: 15000,
     PRE_DRAFT_ACTION: 10000, // later
     VETO_WINDOW: 3000, // later
