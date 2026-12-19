@@ -1135,6 +1135,7 @@ async function beginQuickRoom(players) {
     players: [...humans, ...bots],
     game: null,
     isQuickMatch: true,
+    paid: true, // Quick Match uses entry fee + prize points
     gameMode: "classic",
   };
 
@@ -1175,6 +1176,8 @@ async function beginQuickRoom(players) {
     room._quickVariant = variant;
     const mode = resolveRoomMode(room);
     room.game = initGame(playerNames, isBot, { mode, variant });
+    room.game.paid = room.paid === true || room.isQuickMatch === true;
+    room.game.isQuickMatch = !!room.isQuickMatch;
     const avatars = {};
     room.players.forEach((p) => {
       avatars[p.name] = p.avatar || (p.isBot ? "🤖" : p.name?.[0] || "🙂");
@@ -1483,6 +1486,15 @@ async function awardPointsToPlayers(roomCode) {
   const winners = [...game.eliminated];
   const loser = game.loser;
   const isQuickMatch = room.isQuickMatch || false; // Track if this was a quick match
+  const paid = room.paid === true || isQuickMatch;
+
+  // Free rooms (Create / Join / Vs Bots): no prize points
+  if (!paid) {
+    game.pointsEarned = {};
+    for (const name of game.playerNames) game.pointsEarned[name] = 0;
+    console.log(`Free room ${roomCode}: skipping prize points`);
+    return;
+  }
 
   // Points distribution table
   const pointsTable = PRIZE_TABLE;
@@ -2224,16 +2236,7 @@ io.on("connection", (socket) => {
       await auth.updateUserSession(userId);
     }
 
-    if (userId) {
-      const user = await auth.getUserById(userId);
-      if (!user || user.points < ENTRY_FEE) {
-        return cb({
-          ok: false,
-          error:
-            "Insufficient points. You need at least 20 points to create a room.",
-        });
-      }
-    }
+    // Create / private / vs-bots rooms are free (points only for Quick Match)
     const seats = Math.max(
       gameConfig.MIN_PLAYERS,
       Math.min(gameConfig.MAX_PLAYERS, Number(totalSeats) || gameConfig.DEFAULT_PLAYERS),
@@ -2254,6 +2257,8 @@ io.on("connection", (socket) => {
       game: null,
       gameMode: mode,
       variant: roomVariant,
+      paid: false,
+      isQuickMatch: false,
     };
     socket.join(code);
     socket.data.room = code;
@@ -2276,15 +2281,7 @@ io.on("connection", (socket) => {
     if (room.players.find((p) => p.name === name))
       return cb({ ok: false, error: "Name already taken." });
 
-    if (userId) {
-      const user = await auth.getUserById(userId);
-      if (!user || user.points < ENTRY_FEE) {
-        return cb({
-          ok: false,
-          error: "Insufficient points. You need at least 20 points to join.",
-        });
-      }
-    }
+    // Join is free unless the room is a paid Quick Match (those auto-start)
 
     const skin = await resolvePlayerChitDesign(userId, chitDesign);
     room.players.push({
@@ -2394,14 +2391,17 @@ io.on("connection", (socket) => {
     );
     room.totalSeats = seats;
 
-    for (const player of room.players) {
-      if (!player.isBot && player.userId) {
-        const result = await auth.deductEntryFee(player.userId);
-        if (!result.success) {
-          return cb({
-            ok: false,
-            error: `${player.name} has insufficient points (need 20)`,
-          });
+    // Deduct entry only for paid rooms (Quick Match). Private / bots stay free.
+    if (room.paid === true) {
+      for (const player of room.players) {
+        if (!player.isBot && player.userId) {
+          const result = await auth.deductEntryFee(player.userId);
+          if (!result.success) {
+            return cb({
+              ok: false,
+              error: `${player.name} has insufficient points (need 20)`,
+            });
+          }
         }
       }
     }
@@ -2434,6 +2434,8 @@ io.on("connection", (socket) => {
     const mode = resolveRoomMode(room);
     const variant = resolveVariant(room, room.players);
     room.game = initGame(playerNames, isBot, { mode, variant });
+    room.game.paid = room.paid === true || room.isQuickMatch === true;
+    room.game.isQuickMatch = !!room.isQuickMatch;
     const avatars = {};
     room.players.forEach((p) => {
       avatars[p.name] = p.avatar || (p.isBot ? "🤖" : p.name?.[0] || "🙂");

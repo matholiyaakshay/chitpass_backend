@@ -1711,9 +1711,12 @@ async function sendFriendRequest(fromUserId, toUsername) {
 async function getFriendRequests(userId) {
     try {
         const res = await pool.query(
-            `SELECT fr.*, u.username as from_username
+            `SELECT fr.*, u.username as from_username,
+                    si.emoji as avatar
              FROM friend_requests fr
              JOIN users u ON fr.from_user_id = u.id
+             LEFT JOIN user_equipped ue ON ue.user_id = u.id AND ue.item_type = 'avatar'
+             LEFT JOIN shop_items si ON si.id = ue.shop_item_id
              WHERE fr.to_user_id = $1 AND fr.status = 'pending'
              ORDER BY fr.created_at DESC`,
             [String(userId)]
@@ -1781,11 +1784,14 @@ async function getFriends(userId) {
     try {
         const res = await pool.query(
             `SELECT DISTINCT ON (u.id) u.id, u.username, u.points, u.games_played, u.wins as games_won,
+                    si.emoji as avatar,
                     CASE WHEN us.user_id IS NOT NULL AND us.last_active > NOW() - INTERVAL '5 minutes' 
                     THEN true ELSE false END as is_online
              FROM friendships f
              JOIN users u ON (f.friend_id = u.id OR f.user_id = u.id)
              LEFT JOIN user_sessions us ON u.id = us.user_id
+             LEFT JOIN user_equipped ue ON ue.user_id = u.id AND ue.item_type = 'avatar'
+             LEFT JOIN shop_items si ON si.id = ue.shop_item_id
              WHERE (f.user_id = $1 OR f.friend_id = $1) AND u.id != $1
              ORDER BY u.id, is_online DESC, u.username`,
             [String(userId)]
@@ -1816,10 +1822,13 @@ async function removeFriend(userId, friendId) {
 async function getOnlineFriends(userId) {
     try {
         const res = await pool.query(
-            `SELECT DISTINCT ON (u.id) u.id, u.username
+            `SELECT DISTINCT ON (u.id) u.id, u.username,
+                    si.emoji as avatar
              FROM friendships f
              JOIN users u ON (f.friend_id = u.id OR f.user_id = u.id)
              JOIN user_sessions us ON u.id = us.user_id
+             LEFT JOIN user_equipped ue ON ue.user_id = u.id AND ue.item_type = 'avatar'
+             LEFT JOIN shop_items si ON si.id = ue.shop_item_id
              WHERE (f.user_id = $1 OR f.friend_id = $1) 
              AND u.id != $1
              AND us.last_active > NOW() - INTERVAL '5 minutes'
